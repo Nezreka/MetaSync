@@ -1,9 +1,13 @@
+import Link from 'next/link'
 import { redirect } from 'next/navigation'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
 import { bindingState, nodeFingerprint } from '@/lib/binding'
 import { AdminRevokeButton } from './revoke-button'
 import { AdminUnbindButton } from './unbind-button'
+import { BrandLockup } from '@/components/brand'
+import { PageHeader } from '@/components/page-header'
+import { IconArrowRight, IconChart, IconKey, IconOverview } from '@/components/icons'
 
 export const metadata = { title: 'Admin — MetaSync Portal' }
 
@@ -56,23 +60,43 @@ export default async function AdminPage() {
   const now = new Date()
 
   return (
-    <div className="mx-auto w-full max-w-4xl px-4 py-10 text-white">
-      <h1 className="text-2xl font-semibold tracking-tight">Admin</h1>
-      <p className="mt-1.5 text-sm text-white/50">
-        What the operator can see (PORTAL-DESIGN.md §4, rule P5): accounts
-        exist, their keys exist and when they last checked in. No signals,
-        no key values, nothing attributable — by design.
-      </p>
+    <div className="min-h-screen text-white">
+      <header className="border-b border-white/[0.06] bg-[#0a0a0a]/80 backdrop-blur-md">
+        <div className="mx-auto flex h-16 w-full max-w-5xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-10">
+          <BrandLockup href="/dashboard" />
+          <Link
+            href="/dashboard"
+            className="btn-ghost inline-flex items-center gap-2 px-4 py-2 text-sm font-medium"
+          >
+            Back to dashboard
+            <IconArrowRight className="h-4 w-4" />
+          </Link>
+        </div>
+      </header>
 
-      <div className="mt-8 grid grid-cols-3 gap-4">
+      <div className="rise mx-auto w-full max-w-5xl px-4 py-10 sm:px-6 lg:px-10">
+      <PageHeader
+        kicker="Operator"
+        title="Admin"
+        description="What the operator can see (PORTAL-DESIGN.md §4, rule P5): accounts exist, their keys exist and when they last checked in. No signals, no key values, nothing attributable — by design."
+      />
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         {[
-          { label: 'Accounts', value: accounts.length },
-          { label: 'Active keys', value: activeKeys },
-          { label: 'Keys all-time', value: totalKeys },
+          { label: 'Accounts', value: accounts.length, icon: IconOverview },
+          { label: 'Active keys', value: activeKeys, icon: IconKey },
+          { label: 'Keys all-time', value: totalKeys, icon: IconChart },
         ].map((s) => (
           <div key={s.label} className="card-glass p-5">
-            <p className="text-2xl font-semibold">{s.value}</p>
-            <p className="mt-1 text-xs uppercase tracking-wider text-white/40">{s.label}</p>
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-white/40">
+                {s.label}
+              </p>
+              <s.icon className="h-4 w-4 text-[#1ed760]" />
+            </div>
+            <p className="mt-2.5 text-[26px] font-semibold leading-none tracking-tight">
+              {s.value}
+            </p>
           </div>
         ))}
       </div>
@@ -112,9 +136,9 @@ export default async function AdminPage() {
                   return (
                     <li
                       key={k.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] bg-black/30 px-3 py-2"
+                      className="flex flex-col gap-2 rounded-[10px] bg-black/30 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                     >
-                      <span className="text-sm text-white/70">
+                      <span className="min-w-0 text-sm text-white/70">
                         <span className="font-medium text-white">{k.label}</span>{' '}
                         <span className="font-mono text-xs text-white/50">
                           {k.keyPrefix}••••••••
@@ -131,7 +155,7 @@ export default async function AdminPage() {
                               : 'no node bound'}
                         </span>
                       </span>
-                      <span className="flex gap-2">
+                      <span className="flex shrink-0 gap-2">
                         {bState === 'bound' && (
                           <AdminUnbindButton keyId={k.id} label={k.label} fingerprint={boundFp} />
                         )}
@@ -147,6 +171,7 @@ export default async function AdminPage() {
         {accounts.length === 0 && (
           <p className="text-sm text-white/40">No accounts yet.</p>
         )}
+      </div>
       </div>
     </div>
   )
