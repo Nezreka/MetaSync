@@ -37,6 +37,12 @@
   --color-ss-info: #38bdf8;
 }
 
+html {
+  /* Base under the body gradient: overscroll and any unpainted edge
+     stay near-black instead of flashing the browser's default white. */
+  background: #080808;
+}
+
 body {
   /* SoulSync dashboard body: near-black 135deg gradient (style.css). */
   background: linear-gradient(
@@ -48,6 +54,17 @@ body {
   background-attachment: fixed;
   color: #ffffff;
   font-family: var(--font-sans);
+}
+
+::selection {
+  background: rgba(30, 215, 96, 0.35);
+  color: #ffffff;
+}
+
+/* One visible focus language everywhere: accent ring, offset on dark. */
+:where(a, button, input, [tabindex]):focus-visible {
+  outline: 2px solid rgba(30, 215, 96, 0.75);
+  outline-offset: 2px;
 }
 
 /* SoulSync glass card (dashboard-premier.css .listen-hero/.weekly-digest):
@@ -142,4 +159,117 @@ body {
   letter-spacing: 0.16em;
   text-transform: uppercase;
   color: #1ed760;
+}
+
+/* ── UI overhaul additions (Dec 2026) ──────────────────────────────────
+   Same token family as above; these are the shared pieces the grown-up
+   portal reuses across the public pages and the dashboard shell. */
+
+/* Text input in the dashboard's control language (tokens.css
+   radius-control, surface fill, hairline line; accent border on focus). */
+.input-field {
+  width: 100%;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.4);
+  color: #ffffff;
+  border-radius: 10px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  transition: border-color 0.18s ease;
+}
+.input-field::placeholder {
+  color: rgba(255, 255, 255, 0.25);
+}
+.input-field:focus {
+  border-color: rgba(30, 215, 96, 0.6);
+  outline: none;
+}
+
+/* Dashboard navigation item (sidebar + mobile drawer). */
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  border-radius: 10px;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  color: rgba(255, 255, 255, 0.6);
+  border: 1px solid transparent;
+  transition:
+    background 0.18s ease,
+    color 0.18s ease,
+    border-color 0.18s ease;
+}
+.nav-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: #ffffff;
+}
+.nav-item-active {
+  background: rgba(29, 185, 84, 0.12);
+  border-color: rgba(29, 185, 84, 0.25);
+  color: #ffffff;
+}
+.nav-item-active:hover {
+  background: rgba(29, 185, 84, 0.16);
+}
+.nav-item-active svg {
+  color: #1ed760;
+}
+
+/* "Coming soon" chip for sections that are planned, not yet live. */
+.chip-soon {
+  border-radius: 999px;
+  border: 1px solid rgba(245, 185, 66, 0.3);
+  background: rgba(245, 185, 66, 0.1);
+  color: #fcd34d;
+  padding: 0.0625rem 0.5rem;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Ambient accent glow behind heroes / page tops: the dashboard's
+   accent at very low alpha, fading out — atmosphere, not decoration
+   competing with content. Pair with a relative parent. */
+.hero-glow {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.hero-glow::before {
+  content: '';
+  position: absolute;
+  top: -320px;
+  left: 50%;
+  width: 900px;
+  height: 560px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    closest-side,
+    rgba(29, 185, 84, 0.16),
+    rgba(29, 185, 84, 0.05) 55%,
+    transparent 75%
+  );
+}
+
+/* Gentle entrance for page content (transform/opacity only). */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.rise {
+  animation: rise-in 0.45s ease both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rise {
+    animation: none;
+  }
 }
