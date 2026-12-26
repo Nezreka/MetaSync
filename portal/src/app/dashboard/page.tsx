@@ -88,7 +88,7 @@ export default async function DashboardPage() {
             <p className="mt-2.5 truncate text-[26px] font-semibold leading-none tracking-tight">
               {s.value}
             </p>
-            <p className="mt-2 truncate text-xs text-white/40" title={s.sub}>
+            <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-white/40" title={s.sub}>
               {s.sub}
             </p>
           </div>
