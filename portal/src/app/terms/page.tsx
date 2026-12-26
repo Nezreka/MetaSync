@@ -1,13 +1,18 @@
 import Link from 'next/link'
+import { auth } from '@/auth'
+import { SiteHeader, SiteFooter } from '@/components/site-chrome'
 
 export const metadata = { title: 'Terms of Service — MetaSync Portal' }
 
 const h2 = 'mt-10 text-xl font-semibold tracking-tight'
 const p = 'mt-3 text-sm leading-relaxed text-white/60'
 
-export default function TermsPage() {
+export default async function TermsPage() {
+  const session = await auth()
   return (
-    <main className="min-h-screen px-4 py-16 text-white">
+    <div className="min-h-screen text-white">
+      <SiteHeader signedIn={!!session?.user} />
+    <main className="px-4 py-16">
       <div className="mx-auto w-full max-w-2xl">
         <p className="kicker">MetaSync</p>
         <h1 className="mt-3 text-4xl font-semibold tracking-tight">Terms of Service</h1>
@@ -93,5 +98,7 @@ export default function TermsPage() {
         </p>
       </div>
     </main>
+      <SiteFooter />
+    </div>
   )
 }

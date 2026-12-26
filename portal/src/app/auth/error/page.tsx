@@ -1,4 +1,5 @@
 import Link from 'next/link'
+import { BrandMark } from '@/components/brand'
 
 const MESSAGES: Record<string, { title: string; body: string }> = {
   OAuthAccountNotLinked: {
@@ -36,8 +37,13 @@ export default async function AuthErrorPage({
   const { title, body } = MESSAGES[error ?? ''] ?? MESSAGES.Default
 
   return (
-    <main className="flex min-h-screen items-center justify-center px-4">
-      <div className="card-glass w-full max-w-sm p-8 text-center">
+    <main className="relative flex min-h-screen items-center justify-center px-4">
+      <div className="hero-glow" />
+      <div className="rise relative w-full max-w-sm">
+        <div className="mb-6 flex justify-center">
+          <BrandMark size={44} />
+        </div>
+      <div className="card-glass p-8 text-center">
         <h1 className="text-xl font-semibold tracking-tight text-white">{title}</h1>
         <p className="mt-2 text-sm text-white/50">{body}</p>
         <Link
@@ -46,6 +52,7 @@ export default async function AuthErrorPage({
         >
           Back to sign-in
         </Link>
+      </div>
       </div>
     </main>
   )

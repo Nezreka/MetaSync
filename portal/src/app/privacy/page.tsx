@@ -1,13 +1,18 @@
 import Link from 'next/link'
+import { auth } from '@/auth'
+import { SiteHeader, SiteFooter } from '@/components/site-chrome'
 
 export const metadata = { title: 'Privacy Policy — MetaSync Portal' }
 
 const h2 = 'mt-10 text-xl font-semibold tracking-tight'
 const p = 'mt-3 text-sm leading-relaxed text-white/60'
 
-export default function PrivacyPage() {
+export default async function PrivacyPage() {
+  const session = await auth()
   return (
-    <main className="min-h-screen px-4 py-16 text-white">
+    <div className="min-h-screen text-white">
+      <SiteHeader signedIn={!!session?.user} />
+    <main className="px-4 py-16">
       <div className="mx-auto w-full max-w-2xl">
         <p className="kicker">MetaSync</p>
         <h1 className="mt-3 text-4xl font-semibold tracking-tight">Privacy Policy</h1>
@@ -127,5 +132,7 @@ export default function PrivacyPage() {
         </p>
       </div>
     </main>
+      <SiteFooter />
+    </div>
   )
 }
