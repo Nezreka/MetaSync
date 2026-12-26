@@ -32,8 +32,12 @@ export function DashboardNav({
   onNavigate?: () => void
 }) {
   const pathname = usePathname()
-  const isActive = (href: string, exact: boolean) =>
-    exact ? pathname === href : pathname === href || pathname.startsWith(`${href}/`)
+  const isActive = (href: string, exact: boolean) => {
+    if (!pathname) return false
+    return exact
+      ? pathname === href
+      : pathname === href || pathname.startsWith(`${href}/`)
+  }
 
   return (
     <nav className="flex-1 space-y-6 overflow-y-auto px-3">

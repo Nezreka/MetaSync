@@ -50,7 +50,7 @@ export default async function DashboardPage() {
       icon: IconKey,
       label: 'Active keys',
       value: String(active.length),
-      sub: `of ${keys.length} total · up to 5 per account`,
+      sub: `of ${keys.length} total · up to 5 active per account`,
     },
     {
       icon: IconClock,

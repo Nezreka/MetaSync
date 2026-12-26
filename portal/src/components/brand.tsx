@@ -34,12 +34,14 @@ export function BrandMark({ size = 34 }: { size?: number }) {
 export function BrandLockup({
   href = '/',
   sub = 'SIN network portal',
+  onClick,
 }: {
   href?: string
   sub?: string | null
+  onClick?: () => void
 }) {
   return (
-    <Link href={href} className="group inline-flex items-center gap-3">
+    <Link href={href} onClick={onClick} className="group inline-flex items-center gap-3">
       <BrandMark />
       <span className="leading-tight">
         <span className="block text-[17px] font-semibold tracking-tight text-white transition group-hover:text-white/85">

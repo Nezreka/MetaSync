@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BrandLockup, BrandMark } from './brand'
 import { DashboardNav } from './dashboard-nav'
 import { IconClose, IconMenu } from './icons'
@@ -23,7 +23,50 @@ export function DashboardShell({
   children: React.ReactNode
 }) {
   const [open, setOpen] = useState(false)
+  const menuButtonRef = useRef<HTMLButtonElement>(null)
+  const drawerRef = useRef<HTMLDivElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
   const initial = (name || email || '?').trim().charAt(0).toUpperCase()
+
+  // The drawer declares aria-modal, so it behaves like one while open:
+  // Escape closes it, body scroll locks, focus lands inside the drawer
+  // and stays there (simple trap), and closing returns focus to the
+  // Menu button that opened it.
+  useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const menuButton = menuButtonRef.current
+    closeButtonRef.current?.focus()
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false)
+        return
+      }
+      if (e.key === 'Tab' && drawerRef.current) {
+        const focusables = drawerRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled])',
+        )
+        if (focusables.length === 0) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      document.removeEventListener('keydown', onKeyDown)
+      menuButton?.focus()
+    }
+  }, [open ])
 
   const account = (
     <div className="border-t border-white/10 px-5 py-4">
@@ -59,6 +102,7 @@ export function DashboardShell({
             <span className="text-[15px] font-semibold tracking-tight">MetaSync</span>
           </span>
           <button
+            ref={menuButtonRef}
             type="button"
             onClick={() => setOpen(true)}
             aria-label="Open navigation"
@@ -81,10 +125,14 @@ export function DashboardShell({
             onClick={() => setOpen(false)}
             className="absolute inset-0 h-full w-full bg-black/70 backdrop-blur-sm"
           />
-          <div className="sidebar-glass absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col">
+          <div
+            ref={drawerRef}
+            className="sidebar-glass absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col"
+          >
             <div className="flex items-center justify-between px-5 pb-6 pt-6">
-              <BrandLockup href="/dashboard" />
+              <BrandLockup href="/dashboard" onClick={() => setOpen(false)} />
               <button
+                ref={closeButtonRef}
                 type="button"
                 onClick={() => setOpen(false)}
                 aria-label="Close navigation"
