@@ -122,13 +122,15 @@ def _serve(handler_cls) -> tuple[ThreadingHTTPServer, str]:
 
 class MockSoulSync:
     def __init__(self, watchlist=WATCHLIST, wishlist=WISHLIST, albums=ALBUMS, fail_sync=False, downloads=None,
-                 listening=None):
+                 listening=None, listening_tracks=None):
         """``listening=None`` means a SoulSync build without the
-        listening-activity endpoint (404)."""
+        listening-activity endpoint (404); ``listening_tracks=None``
+        likewise for listening-track-activity."""
         outer = self
         self.syncs: list[dict] = []
         self.downloads = downloads
         self.listening = listening
+        self.listening_tracks = listening_tracks
         self.gets: list[tuple[str, dict]] = []  # (path, query params) of every GET
 
         class Handler(_Base):
@@ -142,6 +144,8 @@ class MockSoulSync:
                     return self._send(200, _envelope({"albums": outer.downloads or []}))
                 if parsed.path == "/api/v1/library/listening-activity" and outer.listening is not None:
                     return self._send(200, _envelope({"albums": outer.listening}))
+                if parsed.path == "/api/v1/library/listening-track-activity" and outer.listening_tracks is not None:
+                    return self._send(200, _envelope({"tracks": outer.listening_tracks}))
                 if parsed.path in ("/api/v1/wishlist", "/api/v1/library/albums"):
                     key = "tracks" if parsed.path.endswith("wishlist") else "albums"
                     all_items = wishlist if key == "tracks" else albums
