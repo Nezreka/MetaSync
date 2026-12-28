@@ -413,6 +413,88 @@ describe("catalog publish validation", () => {
     );
   });
 
+  test("genres dedupe is case-insensitive, keeps the first form, and caps after dedupe", () => {
+    const result = validateCatalogPublish({
+      ...entry(),
+      genres: ["Rock", "rock", "ROCK"],
+    });
+    assert.equal(result.ok, true);
+    if (result.ok) assert.deepEqual(result.value.genres, ["Rock"]);
+    // Four raw items that dedupe down to one are accepted (the >3
+    // count check runs on the deduped list, like user_tags).
+    const dupes = validateCatalogPublish({
+      ...entry(),
+      genres: ["a", "A", "a", "A"],
+    });
+    assert.equal(dupes.ok, true);
+    if (dupes.ok) assert.deepEqual(dupes.value.genres, ["a"]);
+    // Four DISTINCT genres still exceed the cap.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["a", "b", "c", "d"] }).ok,
+      false,
+    );
+  });
+
+  test("rejects genres/user_tags carrying characters Postgres cannot store", () => {
+    // NUL in a user tag: jsonb rejects it, so validation must —
+    // otherwise the publish dies as a 500 at insert time.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), user_tags: ["a\u0000b"] }).ok,
+      false,
+    );
+    // A lone (unpaired) surrogate in a genre.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["a\ud800b"] }).ok,
+      false,
+    );
+    assert.equal(
+      validateCatalogPublish({ ...entry(), user_tags: ["a\udc00b"] }).ok,
+      false,
+    );
+    // An interior newline (a control character) in a tag / genre.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), user_tags: ["night\ndrive"] }).ok,
+      false,
+    );
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["ro\tck"] }).ok,
+      false,
+    );
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["ro\u007fck"] }).ok,
+      false,
+    );
+    // The shared string validators close the same hole on the
+    // entry and track fields (name / track title here).
+    assert.equal(validateCatalogPublish({ ...entry(), name: "a\u0000b" }).ok, false);
+    assert.equal(
+      validateCatalogPublish({
+        ...entry(),
+        tracks: [{ title: "a\ud800b", artist: "A" }],
+      }).ok,
+      false,
+    );
+    // A valid surrogate pair (a real astral character) is fine.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["🎵 beats"] }).ok,
+      true,
+    );
+  });
+
+  test("user_tags raw array is capped before normalization", () => {
+    // 65 raw duplicates would normalize to a single tag, but the
+    // raw array itself is over the ceiling and is rejected outright.
+    const many = Array.from({ length: 65 }, () => "same");
+    assert.equal(validateCatalogPublish({ ...entry(), user_tags: many }).ok, false);
+    // Exactly at the raw ceiling is accepted (and dedupes to one).
+    const atCeiling = validateCatalogPublish({
+      ...entry(),
+      user_tags: Array.from({ length: 64 }, () => "same"),
+    });
+    assert.equal(atCeiling.ok, true);
+    if (atCeiling.ok) assert.deepEqual(atCeiling.value.user_tags, ["same"]);
+  });
+
   test("catalogSearchText covers genres and user tags", () => {
     const text = catalogSearchText({
       name: "Mix",
@@ -788,6 +870,23 @@ describe("catalog routes (fake db, portal tokens)", () => {
     const body = (await res.json()) as { error: string; details: string[] };
     assert.equal(body.error, "invalid_catalog_entry");
     assert.ok(body.details.length > 0);
+  });
+
+  test("route returns 400 (not a 500 at insert) for tags/genres Postgres cannot store", async () => {
+    const { app, fake, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    for (const overrides of [
+      { user_tags: ["a\u0000b"] },
+      { genres: ["a\ud800b"] },
+      { user_tags: ["night\ndrive"] },
+    ]) {
+      const res = await tokenCall(app, token, nodeA, "PUT",
+        "/v1/catalog/playlists/road-trip",
+        JSON.stringify(entry(overrides)));
+      assert.equal(res.status, 400, JSON.stringify(overrides));
+      assert.equal(((await res.json()) as { error: string }).error, "invalid_catalog_entry");
+    }
+    assert.equal(fake.catalogRows.length, 0);
   });
 
   test("publish cap: 10 entries per publisher, the 11th is refused, updates and deletes free slots", async () => {

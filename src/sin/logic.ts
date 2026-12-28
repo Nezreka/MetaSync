@@ -789,9 +789,34 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** True when a string carries characters a Postgres text/jsonb
+ *  column cannot store: control characters (U+0000–U+001F and
+ *  U+007F — NUL above all, which Postgres rejects outright, making
+ *  an otherwise-validated publish die as an unhandled 500 at insert
+ *  time) or lone/unpaired surrogates (not encodable as UTF-8, so
+ *  they can never cross into the database either). Valid paired
+ *  surrogates (real astral characters) are fine. */
+export function hasUnsafeStringChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++; // consume the low half of a valid pair
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true; // unpaired low surrogate
+    }
+  }
+  return false;
+}
+
 function isNonEmptyString(value: unknown, maxChars: number): value is string {
   return (
-    typeof value === "string" && value.length > 0 && value.length <= maxChars
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxChars &&
+    !hasUnsafeStringChars(value)
   );
 }
 
@@ -1061,6 +1086,12 @@ export const MAX_CATALOG_GENRE_CHARS = 40;
  *  most 24 chars AFTER ingest normalization (trim, lowercase, dedupe). */
 export const MAX_CATALOG_USER_TAGS = 8;
 export const MAX_CATALOG_USER_TAG_CHARS = 24;
+/** Raw user_tags array ceiling, enforced BEFORE the normalization
+ *  loop: the normalized caps alone would let a body carry an
+ *  unbounded array of duplicates (bounded only by the 12 MB body
+ *  cap) and pay the dedupe walk over all of it. No real entry
+ *  needs more raw tags than this to land its ≤8 normalized ones. */
+export const MAX_CATALOG_USER_TAGS_RAW = 64;
 /** One day in ms: no real track is longer, and the cap keeps a bogus
  *  duration from poisoning displays. */
 export const MAX_CATALOG_TRACK_DURATION_MS = 86_400_000;
@@ -1123,7 +1154,11 @@ const CATALOG_FIELDS = [
 const CATALOG_TRACK_FIELDS = ["title", "artist", "album", "duration_ms", "mbid"];
 
 function isStringWithin(value: unknown, maxChars: number): value is string {
-  return typeof value === "string" && value.length <= maxChars;
+  return (
+    typeof value === "string" &&
+    value.length <= maxChars &&
+    !hasUnsafeStringChars(value)
+  );
 }
 
 /** A share URL must be an absolute http(s) URL with no userinfo: a
@@ -1264,29 +1299,37 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
   if (input.mode !== "mirror" && input.mode !== "stream") {
     errors.push("mode must be one of: mirror, stream");
   }
-  // Genres: optional; an array of at most MAX_CATALOG_GENRES strings,
-  // each non-blank after trimming and at most MAX_CATALOG_GENRE_CHARS
-  // chars. Stored trimmed, deduped preserving order (case kept).
+  // Genres: optional; at most MAX_CATALOG_GENRES strings AFTER
+  // dedupe, each non-blank after trimming and at most
+  // MAX_CATALOG_GENRE_CHARS chars. Stored trimmed, deduped
+  // preserving order (first occurrence's case kept; the dedupe key
+  // is the lowercased value, so "Rock"/"rock"/"ROCK" are one
+  // genre). The count cap applies to the deduped list, matching
+  // user_tags below. Items carrying characters Postgres cannot
+  // store (hasUnsafeStringChars) are rejected here, never at
+  // insert time.
   let genres: string[] = [];
   if (input.genres !== undefined) {
     if (!Array.isArray(input.genres)) {
       errors.push("genres must be an array");
-    } else if (input.genres.length > MAX_CATALOG_GENRES) {
-      errors.push(`genres exceeds max of ${MAX_CATALOG_GENRES} per catalog entry`);
     } else {
       const seen = new Set<string>();
       for (const [j, rawGenre] of input.genres.entries()) {
-        if (typeof rawGenre !== "string" || rawGenre.trim().length === 0 || rawGenre.trim().length > MAX_CATALOG_GENRE_CHARS) {
+        if (typeof rawGenre !== "string" || rawGenre.trim().length === 0 || rawGenre.trim().length > MAX_CATALOG_GENRE_CHARS || hasUnsafeStringChars(rawGenre.trim())) {
           errors.push(
             `genres[${j}] must be a non-blank string of at most ${MAX_CATALOG_GENRE_CHARS} chars`,
           );
           continue;
         }
         const genre = rawGenre.trim();
-        if (!seen.has(genre)) {
-          seen.add(genre);
+        const key = genre.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
           genres.push(genre);
         }
+      }
+      if (genres.length > MAX_CATALOG_GENRES) {
+        errors.push(`genres exceeds max of ${MAX_CATALOG_GENRES} per catalog entry`);
       }
     }
   }
@@ -1298,6 +1341,10 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
   if (input.user_tags !== undefined) {
     if (!Array.isArray(input.user_tags)) {
       errors.push("user_tags must be an array");
+    } else if (input.user_tags.length > MAX_CATALOG_USER_TAGS_RAW) {
+      errors.push(
+        `user_tags exceeds max raw length of ${MAX_CATALOG_USER_TAGS_RAW} per catalog entry`,
+      );
     } else {
       const seen = new Set<string>();
       let badItem = false;
@@ -1308,6 +1355,18 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
           continue;
         }
         const tag = rawTag.trim().toLowerCase();
+        if (hasUnsafeStringChars(tag)) {
+          // Characters Postgres cannot store (control characters,
+          // lone surrogates) are a hard error, not a silent drop:
+          // silently dropping would publish a different tag set
+          // than the owner sent, and passing them through would
+          // 500 at insert time.
+          errors.push(
+            `user_tags[${j}] must not contain control characters or lone surrogates`,
+          );
+          badItem = true;
+          continue;
+        }
         if (tag.length === 0 || seen.has(tag)) continue;
         seen.add(tag);
         userTags.push(tag);
