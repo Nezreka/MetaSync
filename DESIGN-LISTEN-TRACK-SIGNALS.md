@@ -194,6 +194,17 @@ still help if another failed.
   on its own as installs and opt-ins grow, and the signal ships
   now so the counts exist when the network can use them. Shipping
   the pipe before the flood is the point.
+- **A permanently dead recording ID holds the chart pending.** A
+  network item that never resolves (a recording MusicBrainz has
+  deleted, say) keeps Top Tracks on its last good version rather
+  than publishing around the gap — the same posture the album
+  charts take toward an unresolvable release group. In practice a
+  bogus ID must first be reported by the same 15 installs before
+  it can hold anything, which makes the realistic case a shared
+  wrong match (which resolves — it is a real recording, just the
+  wrong one) rather than a phantom. Accepted for v1; if it ever
+  bites, the fix is a dead-item rule in the composer, not a weaker
+  publish discipline.
 - **Randomized response remains the stronger option, not built.**
   The album design (§6) named it for exactly this widening: if
   track listening ever grows past one capped, binary, thresholded

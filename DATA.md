@@ -371,7 +371,7 @@ preview before first send; toggle-gated types stay off until flipped.
 
 ## 8. What the backend stores (Neon Postgres)
 
-Schema: `src/sin/schema.ts`, migrations `db/migrations/0001`–`0010`.
+Schema: `src/sin/schema.ts`, migrations `db/migrations/0001`–`0015`.
 
 | Table | Columns (complete) | Purpose / retention |
 |---|---|---|

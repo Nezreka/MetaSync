@@ -107,6 +107,17 @@ def is_uuid_shape(value: Any) -> bool:
     return isinstance(value, str) and bool(_UUID_SHAPE.match(value))
 
 
+def _count(value: Any) -> int:
+    """A count off the wire, or 0 when it is not a number. SoulSync's
+    aggregates are ints, but a malformed row must cost that row its
+    counts, never the whole report: an exception here would abort
+    every signal type for the week, on every retry."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def wishlist_release_group_mbid(track: dict[str, Any]) -> str | None:
     # SoulSync's MusicBrainz worker matches wishlist rows in the background
     # and serves the result on the row itself; raw track_data keys are the
@@ -372,9 +383,9 @@ def compute_signals(
             rg = release_to_group.get(release_id.lower())
             if not rg:
                 continue
-            plays = int(row.get("plays") or 0)
-            tracks = int(row.get("distinct_tracks") or 0)
-            days = int(row.get("distinct_days") or 0)
+            plays = _count(row.get("plays"))
+            tracks = _count(row.get("distinct_tracks"))
+            days = _count(row.get("distinct_days"))
             # Two editions of one album sum into their group.
             p, t, d = by_group.get(rg, (0, 0, 0))
             by_group[rg] = (p + plays, t + tracks, max(d, days))
@@ -396,16 +407,29 @@ def compute_signals(
     # the LISTEN_TRACK_LIMIT most-played such tracks.
     listen_track_candidates = 0
     if listening_tracks is not None:
-        qualified_tracks: list[tuple[str, int, int]] = []
+        # Aggregate by recording first: one recording can arrive on
+        # more than one row (the same song on two library tracks), and
+        # the cap counts recordings, not rows — an unaggregated
+        # duplicate would eat two cap slots for one song. Plays sum;
+        # days take the max, the conservative read (the true union of
+        # days is unknowable from aggregates), mirroring how album
+        # rows sum into their group above.
+        by_recording: dict[str, tuple[int, int]] = {}
         for row in listening_tracks:
             mbid = row.get("musicbrainz_recording_id")
             if not is_uuid_shape(mbid):
                 continue
-            plays = int(row.get("plays") or 0)
-            days = int(row.get("distinct_days") or 0)
-            if days < LISTEN_TRACK_MIN_DAYS:
-                continue
-            qualified_tracks.append((mbid.lower(), plays, days))
+            key = mbid.lower()
+            plays, days = by_recording.get(key, (0, 0))
+            by_recording[key] = (
+                plays + _count(row.get("plays")),
+                max(days, _count(row.get("distinct_days"))),
+            )
+        qualified_tracks = [
+            (mbid, plays, days)
+            for mbid, (plays, days) in by_recording.items()
+            if days >= LISTEN_TRACK_MIN_DAYS
+        ]
         listen_track_candidates = len(qualified_tracks)
         qualified_tracks.sort(key=lambda item: (-item[1], -item[2], item[0]))
         for mbid, _plays, _days in qualified_tracks[:LISTEN_TRACK_LIMIT]:

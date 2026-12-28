@@ -56,6 +56,36 @@ describe("listen_track report validation", () => {
   });
 });
 
+describe("MbResolver.recording response guard", () => {
+  const resolverReturning = (body: unknown) =>
+    new MbResolver(
+      async () => ({ ok: true, status: 200, json: async () => body }),
+      async () => {},
+    );
+
+  test("a response naming a different recording is not a resolution", async () => {
+    const resolver = resolverReturning({ id: REC(99), title: "Someone Else" });
+    assert.equal(await resolver.recording(REC(1)), null);
+  });
+
+  test("a response with no id is not a resolution", async () => {
+    const resolver = resolverReturning({ title: "Untitled" });
+    assert.equal(await resolver.recording(REC(1)), null);
+  });
+
+  test("a response naming the asked recording resolves", async () => {
+    const resolver = resolverReturning({
+      id: REC(1),
+      title: "The Song",
+      "artist-credit": [{ name: "A", artist: { id: ART(1), name: "A" } }],
+      releases: [],
+    });
+    const bundle = await resolver.recording(REC(1));
+    assert.equal(bundle?.track.id, REC(1));
+    assert.equal(bundle?.track.name, "The Song");
+  });
+});
+
 describe("listen_track counting", () => {
   const closedWeek = () => isoWeekOf(new Date(Date.now() - 7 * 86_400_000));
 
@@ -289,14 +319,14 @@ describe("compose: network Top Tracks", () => {
     assert.equal(top.name, "Top Tracks · from ListenBrainz"); // untouched, not withdrawn, not half-built
   });
 
-  test("the per-artist cap applies to network items, by artist MBID and by name fallback", async () => {
+  test("the per-artist cap counts every key an item carries, so one artist cannot split it", async () => {
     const fake = new FakeSinDb();
     seedListens(fake, [[1, 40], [2, 35], [3, 30], [4, 25], [5, 22], [6, 20]]);
     const nameOnly = (n: number) =>
       recordingBundle({
         id: REC(n),
         title: `Network Song ${n}`,
-        "artist-credit": [{ name: "Same Name" }], // no artist MBID: keyed by name
+        "artist-credit": [{ name: "Same Name" }], // no artist MBID: keyed by name alone
         releases: [],
       });
     const body = await composeWith(fake, {
@@ -312,11 +342,38 @@ describe("compose: network Top Tracks", () => {
     });
     assert.ok(body.published.includes("top-tracks"));
     const top = fake.playlistRows.find((p) => p.key === "top-tracks")!;
-    // Cap is 2 per artist key: REC(3) falls to the MBID key's cap, and
-    // REC(6) to the name key's cap, even though all six name one artist.
+    // REC(1) and REC(2) spend against BOTH the artist-MBID key and the
+    // name key, so the cap of 2 is already spent for "Same Name" in
+    // either namespace: REC(3) is blocked by the MBID key and REC(4-6)
+    // by the name key, even though all six name one artist.
     assert.deepEqual(
       top.tracks.map((t) => (t as { id: string }).id),
-      [REC(1), REC(2), REC(4), REC(5)],
+      [REC(1), REC(2)],
+    );
+  });
+
+  test("a network artist's spend also caps the public fill for that artist", async () => {
+    const fake = new FakeSinDb();
+    seedListens(fake, [[1, 40], [2, 35]]);
+    const body = await composeWith(fake, {
+      charts: chartsWith([
+        publicRow(1, "Same Name"), // no artist MBID on the public side
+        publicRow(2, "Same Name"),
+        publicRow(3, "Other Artist"),
+      ]),
+      mb: fakeMb({
+        [REC(1)]: recBundle(1, 7, "Same Name"),
+        [REC(2)]: recBundle(2, 7, "Same Name"),
+      }),
+    });
+    assert.ok(body.published.includes("top-tracks"));
+    const top = fake.playlistRows.find((p) => p.key === "top-tracks")!;
+    // The two network tracks spend the name key for "Same Name", so
+    // neither public row for that artist gets in; the other artist's
+    // public row fills as usual.
+    assert.deepEqual(
+      top.tracks.map((t) => (t as { id: string }).id),
+      [REC(1), REC(2), REC(903)],
     );
   });
 

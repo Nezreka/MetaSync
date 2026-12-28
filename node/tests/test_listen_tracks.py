@@ -87,6 +87,47 @@ class TestListenTrackSignals(unittest.TestCase):
         self.assertNotIn(_rec(50), sent)
         self.assertNotIn(_rec(LISTEN_TRACK_LIMIT + 9), sent)
 
+    def test_duplicate_rows_for_one_recording_count_once(self):
+        # The same recording can arrive on two rows (the same song on
+        # two library tracks). The cap counts recordings, not rows:
+        # 51 unique qualifying recordings, one of them duplicated,
+        # still send exactly 50, and candidates counts recordings.
+        rows = [
+            {"musicbrainz_recording_id": _rec(i), "plays": 10, "distinct_days": 2}
+            for i in range(51)
+        ]
+        rows.append({"musicbrainz_recording_id": _rec(0), "plays": 1, "distinct_days": 2})
+        result = self._signals(rows)
+        sent = [s for s in result["signals"] if s["type"] == "listen_track"]
+        self.assertEqual(len(sent), LISTEN_TRACK_LIMIT)
+        self.assertEqual(len({s["mbid"] for s in sent}), LISTEN_TRACK_LIMIT)
+        self.assertEqual(result["diagnostics"]["listen_track_candidates"], 51)
+
+    def test_malformed_counts_cost_the_row_not_the_report(self):
+        # A non-numeric plays/distinct_days must not raise: before the
+        # _count guard, one bad row aborted every signal type for the
+        # week, on every retry. Garbage counts read as zero, so the
+        # row cannot qualify, and the good row beside it still sends.
+        rows = [
+            {"musicbrainz_recording_id": _rec(1), "plays": "many", "distinct_days": "lots"},
+            {"musicbrainz_recording_id": _rec(2), "plays": None, "distinct_days": None},
+            {"musicbrainz_recording_id": _rec(3), "plays": 4, "distinct_days": 2},
+        ]
+        result = self._signals(rows)
+        self.assertEqual(_types(result), [f"listen_track:{_rec(3)}"])
+        # The same guard covers the album path's counts.
+        release = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"
+        group = "cccccccc-cccc-4ccc-8ccc-000000000001"
+        album_result = compute_signals(
+            watchlist=[], wishlist=[], albums=[], week_start=W43_START,
+            release_to_group={release: group},
+            listening=[{
+                "musicbrainz_release_id": release,
+                "plays": "many", "distinct_tracks": "lots", "distinct_days": "some",
+            }],
+        )
+        self.assertEqual(album_result["signals"], [])
+
     def test_none_means_the_switch_is_off_and_nothing_is_computed(self):
         result = compute_signals(
             watchlist=[], wishlist=[], albums=[], release_to_group={}, week_start=W43_START,

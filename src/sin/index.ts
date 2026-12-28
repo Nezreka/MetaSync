@@ -1916,7 +1916,13 @@ app.post("/v1/compose", async (c) => {
         .filter((b): b is RecordingBundle => b !== undefined)
         .map((b) => ({
           track: b.track,
-          artistKey: (b.artistMbid ?? b.artistName).toLowerCase(),
+          artistKeys: [
+            ...new Set(
+              [b.artistMbid?.toLowerCase(), b.artistName.toLowerCase()].filter(
+                (k): k is string => !!k,
+              ),
+            ),
+          ],
         })),
       seeds.recordings,
     );

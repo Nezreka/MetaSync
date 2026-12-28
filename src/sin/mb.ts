@@ -299,6 +299,16 @@ export class MbResolver {
     const recording = (await this.getJson(
       `/recording/${mbid}?inc=artists+releases&fmt=json`,
     )) as MbRecordingJson;
+    // A response that does not name the recording that was asked for
+    // is not a resolution. releaseGroup() gets this protection from
+    // its empty-bundle check; a recording bundle is never empty, so
+    // without this guard a malformed 200 would be cached permanently
+    // with a missing (or someone else's) track id and crash the
+    // merge on every later pass. Null = unresolved = the chart
+    // stays pending and nothing is cached.
+    if (typeof recording.id !== "string" || recording.id.toLowerCase() !== mbid.toLowerCase()) {
+      return null;
+    }
     return recordingBundle(recording);
   }
 }

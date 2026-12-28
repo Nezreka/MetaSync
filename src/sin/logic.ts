@@ -1907,12 +1907,15 @@ export interface PublicRecordingRow {
   caa_release_mbid?: string | null;
 }
 
-/** One public row as a playlist track plus the key the per-artist cap
- *  counts it under (first artist MBID, falling back to the name).
+/** One public row as a playlist track plus the keys the per-artist cap
+ *  counts it under: the first artist MBID when the row carries one AND
+ *  the artist name, always. An item spends against every key it has,
+ *  so the same artist cannot take two slots under their MBID and two
+ *  more under their name when different rows key them differently.
  *  Null for a row that cannot be a track at all. */
 function publicRecordingTrack(
   row: PublicRecordingRow,
-): { track: PlaylistTrack; artistKey: string } | null {
+): { track: PlaylistTrack; artistKeys: string[] } | null {
   const id = row.recording_mbid?.toLowerCase();
   const name = row.track_name?.trim();
   const artist = row.artist_name?.trim();
@@ -1925,7 +1928,11 @@ function publicRecordingTrack(
     track.album = { name: row.release_name.trim().slice(0, MAX_TRACK_FIELD_CHARS), ...(cover ? { images: [{ url: cover }] } : {}) };
   }
   if (cover) track.image_url = cover;
-  return { track, artistKey: (row.artist_mbids?.[0] ?? artist).toLowerCase() };
+  const artistKeys = new Set<string>();
+  const mbidKey = row.artist_mbids?.[0]?.toLowerCase();
+  if (mbidKey) artistKeys.add(mbidKey);
+  artistKeys.add(artist.toLowerCase());
+  return { track, artistKeys: [...artistKeys] };
 }
 
 /**
@@ -1946,9 +1953,8 @@ export function topTracksFromRecordings(
     if (out.length >= limit) break;
     const item = publicRecordingTrack(row);
     if (!item || seen.has(item.track.id)) continue;
-    const count = perArtistCount.get(item.artistKey) ?? 0;
-    if (count >= perArtist) continue;
-    perArtistCount.set(item.artistKey, count + 1);
+    if (item.artistKeys.some((k) => (perArtistCount.get(k) ?? 0) >= perArtist)) continue;
+    for (const k of item.artistKeys) perArtistCount.set(k, (perArtistCount.get(k) ?? 0) + 1);
     seen.add(item.track.id);
     out.push(item.track);
   }
@@ -1957,11 +1963,12 @@ export function topTracksFromRecordings(
 
 /** One network item for the Top Tracks merge: a recording that cleared
  *  k this week, already resolved to a playlist track by the composer,
- *  with the key the per-artist cap counts it under (the recording's
- *  first artist MBID, falling back to the artist name). */
+ *  with the keys the per-artist cap counts it under (the recording's
+ *  first artist MBID when it has one, and its artist name, always —
+ *  the same dual keying as publicRecordingTrack). */
 export interface NetworkRecordingTrack {
   track: PlaylistTrack;
-  artistKey: string;
+  artistKeys: string[];
 }
 
 export interface MergedTopTracks {
@@ -1990,14 +1997,19 @@ export function mergeTopTracks(
   const tracks: PlaylistTrack[] = [];
   const seen = new Set<string>();
   const perArtistCount = new Map<string, number>();
+  // Admit an item only if every artist key it carries is under the
+  // cap, then spend against all of them (see publicRecordingTrack).
+  const admit = (keys: string[]): boolean => {
+    if (keys.some((k) => (perArtistCount.get(k) ?? 0) >= perArtist)) return false;
+    for (const k of keys) perArtistCount.set(k, (perArtistCount.get(k) ?? 0) + 1);
+    return true;
+  };
   let networkCount = 0;
   for (const item of network) {
     if (tracks.length >= limit) break;
     const id = item.track.id.toLowerCase();
     if (seen.has(id)) continue;
-    const count = perArtistCount.get(item.artistKey) ?? 0;
-    if (count >= perArtist) continue;
-    perArtistCount.set(item.artistKey, count + 1);
+    if (!admit(item.artistKeys)) continue;
     seen.add(id);
     tracks.push(item.track);
     networkCount += 1;
@@ -2007,9 +2019,7 @@ export function mergeTopTracks(
     if (tracks.length >= limit) break;
     const item = publicRecordingTrack(row);
     if (!item || seen.has(item.track.id)) continue;
-    const count = perArtistCount.get(item.artistKey) ?? 0;
-    if (count >= perArtist) continue;
-    perArtistCount.set(item.artistKey, count + 1);
+    if (!admit(item.artistKeys)) continue;
     seen.add(item.track.id);
     tracks.push(item.track);
     publicCount += 1;
@@ -2028,8 +2038,13 @@ export function networkTopTrackItems(
   week: string,
   limit: number = TOP_TRACKS_NETWORK_LIMIT,
 ): { mbid: string; nodeCount: number }[] {
-  return topItems(sumsFor(aggregates, week, ["listen_track"]), "release-group", limit)
-    .map((i) => ({ mbid: i.mbid, nodeCount: i.score }));
+  // Not topItems: these are recordings, and stamping them with an
+  // album/artist ChartItem kind just to borrow the sort would hand
+  // the next reader a kind field that lies.
+  return [...sumsFor(aggregates, week, ["listen_track"]).entries()]
+    .map(([mbid, score]) => ({ mbid, nodeCount: score }))
+    .sort((a, b) => b.nodeCount - a.nodeCount || a.mbid.localeCompare(b.mbid))
+    .slice(0, limit);
 }
 
 /** Private running counts are kept this long: once a week can no longer
