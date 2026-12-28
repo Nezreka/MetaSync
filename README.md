@@ -93,7 +93,7 @@ needing attention.
 
 ## What SIN collects
 
-Eight signals, computed on your machine, keyed **only by MusicBrainz
+Nine signals, computed on your machine, keyed **only by MusicBrainz
 IDs** — one shared ID per album family, identical across every install
 and every music source. Each weekly report covers the **last full week**
 and lists that week's events, never your library:
@@ -108,13 +108,15 @@ and lists that week's events, never your library:
 | `download_grab` | Re-grabbed, upgraded, or gap-filled an album you already own this week (new arrivals are `recent_add`'s job) | release-group MBID |
 | `download_churn` | **Optional, off by default.** Downloaded 14+ days ago, then removed from your library — confirmed by two weekly reads in a row | release-group MBID |
 | `listen_album` | **Optional, off by default.** You played 3+ different tracks from this album this week (at most your 50 most-played albums; only SoulSync's shared listening history, never a profile that keeps its own) | release-group MBID |
+| `listen_track` | **Optional, off by default, and separate from `listen_album`.** You played this song on 2+ different days this week (at most your 50 most-played such songs; same shared listening history only) | recording MBID |
 
 A week with more than 500 of one kind of event (a bulk import, a
 migration) is held back rather than reported, so a report is never a
 listing of your library or wishlist.
 
 **Never collected, never sent:** listening history, play counts or play
-times (the optional `listen_album` is one yes/no per album per week),
+times (the optional `listen_album` is one yes/no per album per week, and
+`listen_track` one yes/no per song per week),
 track titles or artist/album names as text, file paths, library listings or
 library size, usernames, emails, IP-based identity, or your SoulSync URL.
 
@@ -154,15 +156,19 @@ signal), plus genre and decade editions when enough
 charted albums share a tag. The shared work happens once, on the server:
 only charted albums get looked up on MusicBrainz (track lists, genre,
 year), and each contributes up to its 5 most popular tracks, ranked by
-ListenBrainz's public listening statistics — SIN itself never collects
-track data.
+ListenBrainz's public listening statistics — public catalogue data,
+not anything reported by SIN's installs.
 Everything is cached for everyone. While the network is young, Trending
 and Just Landed fill their empty slots from ListenBrainz's public weekly
 charts. The playlist name says so ("Trending · from ListenBrainz"), and
 network data replaces public data automatically as installs report. Playlists are 50 tracks, led by every album's best song, and come in
 genre and decade editions when enough charted albums share a tag. There
-is also **Top Tracks · from ListenBrainz**, ListenBrainz's public weekly
-song chart with at most 2 songs per artist.
+is also **Top Tracks**: the songs the network itself played most,
+from the optional `listen_track` signals, with ListenBrainz's public
+weekly song chart filling the slots the network leaves empty (at most
+2 songs per artist either way). Its name says which: "Top Tracks in
+SoulSync", "Top Tracks · SoulSync + ListenBrainz", or "Top Tracks ·
+from ListenBrainz".
 
 Your node pulls the finished charts, and SoulSync fetches them from your
 node once a day, matches every track in the background, and shows the
@@ -196,7 +202,7 @@ Pool URL is shown on your portal dashboard after sign-in.
 | `GET /health` | public | `{ ok, service: "sin", version, build: { commit, dirty, source, deployedAt } }`: the exact public commit the live server runs, set from git at deploy |
 | `GET /v1/auth/public-key` | public | The pool's token-signing public key, so a node can verify its access token |
 | `POST /v1/auth/exchange` | pool key + node signature | Trades key + signature for a 24h token; unbound keys get `202 binding_pending` and no token |
-| `POST /v1/report` | token + signature (or the operator's env key) | One weekly report: `{ week, token, signals: [{ type, mbid }], churn_optin? }` (`churn_optin: true` only from a node sharing drop signals; counted per week, never stored per node) for the closed or current week, once per token — max 5,000 signals (1,000 per type, 100 `listen_album`) / 1 MB, strict validation, unknown fields rejected |
+| `POST /v1/report` | token + signature (or the operator's env key) | One weekly report: `{ week, token, signals: [{ type, mbid }], churn_optin? }` (`churn_optin: true` only from a node sharing drop signals; counted per week, never stored per node) for the closed or current week, once per token — max 5,000 signals (1,000 per type, 100 `listen_album`, 100 `listen_track`) / 1 MB, strict validation, unknown fields rejected |
 | `GET /v1/whoami` | token or env key | Connection test for a node; an approved node also gets the network's size (installs that reported the closed week, and the publish threshold) |
 | `GET /v1/index/trending` · `most-wanted` · `breakouts` | token or env key | The public chart indexes for a week |
 | `GET /v1/playlists` | token or env key | The latest published charts as full track lists |

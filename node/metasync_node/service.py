@@ -119,6 +119,7 @@ class NodeService:
                 ("METASYNC_DRY_RUN", "dry_run"),
                 ("METASYNC_SHARE_CHURN", "share_churn"),
                 ("METASYNC_SHARE_LISTENING", "share_listening"),
+                ("METASYNC_SHARE_LISTEN_TRACKS", "share_listen_tracks"),
                 ("METASYNC_META_ANSWERING", "meta_answering"),
             )
             for name, key in switches:
@@ -603,6 +604,18 @@ class NodeService:
                 listening = client.listening_activity(week_start.isoformat(), week_end.isoformat())
             except Exception as err:  # noqa: BLE001 — same rule as downloads: an older SoulSync without the endpoint just sends no listening signals.
                 listening_error = str(err)
+        # Track listening is a separate opt-in from album listening, with
+        # the same rule: its switch off means the endpoint is never called
+        # (DESIGN-LISTEN-TRACK-SIGNALS.md §5).
+        share_listen_tracks = bool(self.store.settings.get("share_listen_tracks", False))
+        listening_tracks: list[dict[str, Any]] | None = None
+        listening_tracks_error: str | None = None
+        if share_listen_tracks:
+            emit({"phase": "listening-tracks", "detail": "Reading last week's per-track listening counts from SoulSync", "page": None, "pages_total": None})
+            try:
+                listening_tracks = client.listening_track_activity(week_start.isoformat(), week_end.isoformat())
+            except Exception as err:  # noqa: BLE001 — same rule as listening: an older SoulSync without the endpoint just sends no track signals.
+                listening_tracks_error = str(err)
         emit({"phase": "resolving", "detail": "Matching albums to MusicBrainz release groups", "page": None, "pages_total": None})
         # This week's work first: download and listening rows, then the
         # albums whose signals depend on this week (landed in it, crossing
@@ -666,6 +679,7 @@ class NodeService:
             share_churn=bool(self.store.settings.get("share_churn", False)),
             library_complete=not albums_truncated,
             listening=listening,
+            listening_tracks=listening_tracks,
             first_seen=self.store.state.get("library_first_seen") or {},
             late_pending=self.store.state.get("late_pending") or {},
         )
@@ -680,6 +694,10 @@ class NodeService:
             result["diagnostics"]["downloads_error"] = downloads_error
         if listening_error:
             result["diagnostics"]["listening_error"] = listening_error
+        if share_listen_tracks:
+            result["diagnostics"]["listening_tracks_available"] = listening_tracks is not None
+        if listening_tracks_error:
+            result["diagnostics"]["listening_tracks_error"] = listening_tracks_error
         # Record the snapshot only on a complete read: a partial picture
         # must never become the "proof" that an album is gone.
         if not albums_truncated:
@@ -1803,6 +1821,7 @@ class NodeService:
             "dry_run": self.dry_run,
             "share_churn": bool(settings.get("share_churn", False)),
             "share_listening": bool(settings.get("share_listening", False)),
+            "share_listen_tracks": bool(settings.get("share_listen_tracks", False)),
             "current_week": iso_week_string(datetime.now(timezone.utc)),
             "report_week": iso_week_string(closed_week_start(datetime.now(timezone.utc))),
             "soulsync_connected": bool((settings.get("soulsync") or {}).get("url")),

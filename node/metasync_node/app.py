@@ -398,6 +398,14 @@ def create_app(service: NodeService) -> Flask:
         flash(f"Listening signals are now {'ON' if store.settings['share_listening'] else 'OFF'}.", "ok")
         return redirect(url_for("dashboard"))
 
+    @app.post("/actions/share-listen-tracks")
+    @login_required
+    def action_share_listen_tracks():
+        store.settings["share_listen_tracks"] = request.form.get("share_listen_tracks") == "on"
+        store.save_settings()
+        flash(f"Track listening signals are now {'ON' if store.settings['share_listen_tracks'] else 'OFF'}.", "ok")
+        return redirect(url_for("dashboard"))
+
     @app.post("/actions/share-churn")
     @login_required
     def action_share_churn():

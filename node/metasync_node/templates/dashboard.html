@@ -148,6 +148,10 @@
       <div class="switch-text"><strong>Share listening signals <em>optional</em></strong><span>Listening signals say "I played at least 3 different tracks from this album last week", for at most your 50 most-played albums — no play counts, times, or track names, and nothing from a SoulSync profile that keeps its own listening history. They power the On Repeat chart. Off by default; with it off, MetaSync does not even read your listening history.</span></div>
       <label class="switch"><input type="checkbox" name="share_listening" onchange="this.form.submit()" {% if status.share_listening %}checked{% endif %}><span class="switch-track"></span><span class="sr-only">Share listening signals (optional)</span></label>
     </form>
+    <form method="post" action="{{ url_for('action_share_listen_tracks') }}" class="switch-row"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="switch-text"><strong>Share track listening signals <em>optional</em></strong><span>Once a week this reports the individual songs you played on two or more different days, as anonymous counts, for at most your 50 most-played such songs: MusicBrainz song IDs only, with no play counts, times, or titles sent, and nothing stored against this node. They power the Top Tracks chart. This is separate from album listening above. Off by default; with it off, MetaSync does not even read your per-track listening.</span></div>
+      <label class="switch"><input type="checkbox" name="share_listen_tracks" onchange="this.form.submit()" {% if status.share_listen_tracks %}checked{% endif %}><span class="switch-track"></span><span class="sr-only">Share track listening signals (optional)</span></label>
+    </form>
   </div>
 </section>
 
