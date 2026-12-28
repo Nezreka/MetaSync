@@ -27,6 +27,7 @@ psql "$DATABASE_URL_UNPOOLED" -f db/migrations/0001_sin_init.sql
 | `0008_count_on_arrival_and_listen.sql` | `report_tokens`, `aggregate_counts` (count on arrival), `listen_album`. **Apply before deploying the matching backend**: the new report path writes these tables. |
 | `0012_meta_revocations.sql` | Metadata revocation feed state: `meta_revocation_state` (per-issuer seq), `meta_seen_bindings` (every node id ever bound — an unbound/deleted binding's id survives only here), `meta_revoked_nodes` (materialized form of the computed revoked set). **Apply before deploying the matching backend**: the feed sync writes these tables on every read. |
 | `0013_binding_unique_on_live_keys.sql` | Narrows `portal_keys_bound_node_public_key_uq` to unrevoked keys, so Regenerate can carry an approved node to the new key and a node on a revoked key can be approved on another. **Apply before deploying the matching portal.** |
+| `0014_catalog_playlists.sql` | `catalog_playlists`: the public playlist catalog (playlist sharing phase 3) — one row per (publisher key, entry key), tracks as JSONB, server-built search text. **Apply before deploying the matching backend**: the catalog routes read and write this table. |
 
 There is no `0011`: it belonged to a metadata claims-ingest design that
 never shipped.

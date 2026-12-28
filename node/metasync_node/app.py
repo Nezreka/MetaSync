@@ -28,6 +28,7 @@ MACHINE_POST_PATHS = frozenset({
     "/local/pair/request", "/local/pair/claim",
     "/local/handoff/pool-key", "/local/disconnect",
     "/local/meta/preview", "/local/meta/query",
+    "/local/catalog/publish", "/local/catalog/unpublish",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -336,6 +337,39 @@ def create_app(service: NodeService) -> Flask:
         # SoulSync's daily "Refresh MetaSync Charts" automation reads this.
         # Offers only: SoulSync shows them as playlists a person can open.
         return service.local_charts()
+
+    @app.post("/local/catalog/publish")
+    @local_key_required
+    def local_catalog_publish():
+        # SoulSync shares one of its playlists publicly: the entry JSON
+        # is forwarded to every enabled pool, which scopes the write to
+        # this node's publisher identity.
+        payload, status = service.local_catalog_publish(_json_body())
+        return payload, status
+
+    @app.post("/local/catalog/unpublish")
+    @local_key_required
+    def local_catalog_unpublish():
+        body = _json_body()
+        payload, status = service.local_catalog_unpublish(
+            str(body.get("entry_key") or ""))
+        return payload, status
+
+    @app.get("/local/catalog/search")
+    @local_key_required
+    def local_catalog_search():
+        # SoulSync browses the public catalog: every enabled pool is
+        # queried and the merged results dedupe by share_url.
+        limit = request.args.get("limit", default=20, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        payload, status = service.local_catalog_search(
+            request.args.get("q", ""),
+            20 if limit is None else limit,
+            0 if offset is None else offset,
+            request.args.get("genre", ""),
+            request.args.get("tag", ""),
+        )
+        return payload, status
 
     @app.post("/local/disconnect")
     @local_key_required
