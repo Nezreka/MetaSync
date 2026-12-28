@@ -763,6 +763,7 @@ class RelayClient:
         terms: list[str] | None = None,
         window_s: float = DEFAULT_WINDOW_SECONDS,
         grace_s: float = DEFAULT_GRACE_SECONDS,
+        payload: dict[str, Any] | None = None,
     ) -> _QueryStream:
         """Ask the network. Returns a blocking iterator of batch dicts.
 
@@ -783,9 +784,26 @@ class RelayClient:
         a reply key and answers come back packed and plain, exactly
         as negotiated in the hello capabilities.
         """
-        if kind not in ("artist", "album", "track"):
+        if kind not in ("artist", "album", "track", "identify"):
             raise ValueError(f"unknown query kind: {kind!r}")
-        if mode == "exact":
+        if kind == "identify":
+            # Hear (design-hear.md section 6): the payload is the
+            # query blob itself — format version, base64 landmarks
+            # (~6 KB for a 12 s capture) and the capture duration.
+            # There are no subjects/terms; the relay protocol
+            # validates the shape on the wire.
+            if mode != "identify":
+                raise ValueError("identify queries use mode 'identify'")
+            if not isinstance(payload, dict) \
+                    or not isinstance(payload.get("landmarks_b64"), str) \
+                    or not payload.get("landmarks_b64"):
+                raise ValueError("identify queries need landmarks_b64")
+            payload = {
+                "format_version": int(payload.get("format_version") or 1),
+                "landmarks_b64": payload["landmarks_b64"],
+                "duration_s": payload.get("duration_s"),
+            }
+        elif mode == "exact":
             if not subjects:
                 raise ValueError("exact queries need at least one subject")
             payload: dict[str, Any] = {"subjects": list(subjects)}
