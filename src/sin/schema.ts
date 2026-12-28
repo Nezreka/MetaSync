@@ -300,6 +300,12 @@ export const catalogPlaylists = pgTable(
     serverName: text("server_name").notNull().default(""),
     /** 'mirror' | 'stream' — how a follower consumes the share link. */
     mode: text("mode").notNull(),
+    /** Auto-computed genre tags for the playlist (at most 3, validated
+     *  in logic.validateCatalogPublish). Distinct from userTags. */
+    genres: jsonb("genres").$type<string[]>().notNull().default([]),
+    /** Owner-written free tags (at most 8, normalized lowercase on
+     *  ingest). Distinct from genres. */
+    userTags: jsonb("user_tags").$type<string[]>().notNull().default([]),
     trackCount: integer("track_count").notNull(),
     tracks: jsonb("tracks").$type<CatalogTrack[]>().notNull(),
     searchText: text("search_text").notNull(),

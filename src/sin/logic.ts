@@ -1049,6 +1049,18 @@ export const MAX_CATALOG_TRACKS = 5000;
 /** Per-track text caps (title/artist/album), same shape as canonical. */
 export const MAX_CATALOG_TRACK_FIELD_CHARS = 512;
 export const MAX_CATALOG_TRACK_MBID_CHARS = 64;
+/** Per-publisher publish cap: a publisher (one publisher_key_id — a
+ *  portal key id, or "admin") may hold at most this many catalog
+ *  entries at once. Updates to an existing entry never count against
+ *  it; deleting an entry frees a slot. */
+export const CATALOG_PUBLISH_LIMIT = 10;
+/** Genre tags on a catalog entry: at most 3 short strings. */
+export const MAX_CATALOG_GENRES = 3;
+export const MAX_CATALOG_GENRE_CHARS = 40;
+/** Owner-written user tags on a catalog entry: at most 8, each at
+ *  most 24 chars AFTER ingest normalization (trim, lowercase, dedupe). */
+export const MAX_CATALOG_USER_TAGS = 8;
+export const MAX_CATALOG_USER_TAG_CHARS = 24;
 /** One day in ms: no real track is longer, and the cap keeps a bogus
  *  duration from poisoning displays. */
 export const MAX_CATALOG_TRACK_DURATION_MS = 86_400_000;
@@ -1083,6 +1095,10 @@ export interface CatalogPublishInput {
   owner_name: string;
   server_name: string;
   mode: CatalogMode;
+  /** Auto-computed genre tags (validated, trimmed, deduped). */
+  genres: string[];
+  /** Owner-written tags (normalized: trimmed, lowercased, deduped). */
+  user_tags: string[];
   share_url: string;
   tracks: CatalogTrack[];
 }
@@ -1098,6 +1114,8 @@ const CATALOG_FIELDS = [
   "owner_name",
   "server_name",
   "mode",
+  "genres",
+  "user_tags",
   "share_url",
   "tracks",
 ];
@@ -1246,6 +1264,68 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
   if (input.mode !== "mirror" && input.mode !== "stream") {
     errors.push("mode must be one of: mirror, stream");
   }
+  // Genres: optional; an array of at most MAX_CATALOG_GENRES strings,
+  // each non-blank after trimming and at most MAX_CATALOG_GENRE_CHARS
+  // chars. Stored trimmed, deduped preserving order (case kept).
+  let genres: string[] = [];
+  if (input.genres !== undefined) {
+    if (!Array.isArray(input.genres)) {
+      errors.push("genres must be an array");
+    } else if (input.genres.length > MAX_CATALOG_GENRES) {
+      errors.push(`genres exceeds max of ${MAX_CATALOG_GENRES} per catalog entry`);
+    } else {
+      const seen = new Set<string>();
+      for (const [j, rawGenre] of input.genres.entries()) {
+        if (typeof rawGenre !== "string" || rawGenre.trim().length === 0 || rawGenre.trim().length > MAX_CATALOG_GENRE_CHARS) {
+          errors.push(
+            `genres[${j}] must be a non-blank string of at most ${MAX_CATALOG_GENRE_CHARS} chars`,
+          );
+          continue;
+        }
+        const genre = rawGenre.trim();
+        if (!seen.has(genre)) {
+          seen.add(genre);
+          genres.push(genre);
+        }
+      }
+    }
+  }
+  // User tags: optional; normalized on ingest FIRST (trim, lowercase,
+  // drop blanks, dedupe preserving order), and the caps are enforced
+  // on the normalized list: at most MAX_CATALOG_USER_TAGS tags, each
+  // at most MAX_CATALOG_USER_TAG_CHARS chars.
+  let userTags: string[] = [];
+  if (input.user_tags !== undefined) {
+    if (!Array.isArray(input.user_tags)) {
+      errors.push("user_tags must be an array");
+    } else {
+      const seen = new Set<string>();
+      let badItem = false;
+      for (const [j, rawTag] of input.user_tags.entries()) {
+        if (typeof rawTag !== "string") {
+          errors.push(`user_tags[${j}] must be a string`);
+          badItem = true;
+          continue;
+        }
+        const tag = rawTag.trim().toLowerCase();
+        if (tag.length === 0 || seen.has(tag)) continue;
+        seen.add(tag);
+        userTags.push(tag);
+      }
+      if (!badItem) {
+        if (userTags.length > MAX_CATALOG_USER_TAGS) {
+          errors.push(`user_tags exceeds max of ${MAX_CATALOG_USER_TAGS} per catalog entry`);
+        }
+        userTags.forEach((tag, j) => {
+          if (tag.length > MAX_CATALOG_USER_TAG_CHARS) {
+            errors.push(
+              `user_tags[${j}] must be at most ${MAX_CATALOG_USER_TAG_CHARS} chars`,
+            );
+          }
+        });
+      }
+    }
+  }
   if (!isShareUrl(input.share_url)) {
     errors.push(
       `share_url must be an http(s) URL of at most ${MAX_CATALOG_SHARE_URL_CHARS} chars, without userinfo`,
@@ -1274,6 +1354,8 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
       owner_name: input.owner_name as string,
       server_name: (input.server_name as string | undefined) ?? "",
       mode: input.mode as CatalogMode,
+      genres,
+      user_tags: userTags,
       share_url: input.share_url as string,
       tracks,
     },
@@ -1281,16 +1363,24 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
 }
 
 /** The lowercase text a catalog search matches against beyond the
- *  entry's own name/owner columns: playlist name, owner, server, and
- *  every track's title, artist, and album. Built server-side from the
- *  validated entry only. */
+ *  entry's own name/owner columns: playlist name, owner, server, the
+ *  genre tags, the user tags, and every track's title, artist, and
+ *  album. Built server-side from the validated entry only. */
 export function catalogSearchText(value: {
   name: string;
   owner_name: string;
   server_name: string;
+  genres?: string[];
+  user_tags?: string[];
   tracks: CatalogTrack[];
 }): string {
-  const parts: string[] = [value.name, value.owner_name, value.server_name];
+  const parts: string[] = [
+    value.name,
+    value.owner_name,
+    value.server_name,
+    ...(value.genres ?? []),
+    ...(value.user_tags ?? []),
+  ];
   for (const track of value.tracks) {
     parts.push(track.title, track.artist);
     if (track.album !== undefined) parts.push(track.album);

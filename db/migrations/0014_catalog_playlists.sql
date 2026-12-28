@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS catalog_playlists (
   owner_name        text        NOT NULL,
   server_name       text        NOT NULL DEFAULT '',
   mode              text        NOT NULL,
+  genres            jsonb       NOT NULL DEFAULT '[]',
+  user_tags         jsonb       NOT NULL DEFAULT '[]',
   track_count       integer     NOT NULL,
   tracks            jsonb       NOT NULL,
   search_text       text        NOT NULL,

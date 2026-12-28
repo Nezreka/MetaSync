@@ -140,6 +140,8 @@ export interface CatalogRow {
   ownerName: string;
   serverName: string;
   mode: string;
+  genres: string[];
+  userTags: string[];
   trackCount: number;
   tracks: unknown[];
   searchText: string;
@@ -299,11 +301,36 @@ class FakeQuery {
         );
       }
       if (cutoff) rows = rows.filter((r) => r.updatedAt > cutoff);
-      const exact = params.filter(
-        (p): p is string =>
-          typeof p === "string" &&
-          !(p.startsWith("%") && p.endsWith("%")),
-      );
+      // The genre/tag filters are sql`exists (select 1 from
+      // jsonb_array_elements_text(genres|user_tags) as
+      // genre_elem|usertag_elem ... lower(...) = $needle)` conditions:
+      // the alias names survive in the SQL text chunks, and the
+      // needles ride as bare string chunks (like the ilike values —
+      // see sqlRawStrings) AFTER the three identical ilike patterns
+      // (name, owner_name, search_text), in condition order (genre
+      // first, then tag — the order searchCatalog pushes them).
+      // Emulated as a case-insensitive EXACT tag match.
+      const condText = sqlText(this.cond);
+      const hasJsonbFilter = condText.includes("jsonb_array_elements_text");
+      if (hasJsonbFilter) {
+        const kinds: ("genres" | "userTags")[] = [];
+        if (condText.includes("genre_elem")) kinds.push("genres");
+        if (condText.includes("usertag_elem")) kinds.push("userTags");
+        const needles = sqlRawStrings(this.cond).slice(3);
+        kinds.forEach((kind, i) => {
+          const needle = (needles[i] ?? "").toLowerCase();
+          rows = rows.filter((r) =>
+            (r[kind] ?? []).some((t) => t.toLowerCase() === needle),
+          );
+        });
+      }
+      const exact = hasJsonbFilter
+        ? []
+        : params.filter(
+            (p): p is string =>
+              typeof p === "string" &&
+              !(p.startsWith("%") && p.endsWith("%")),
+          );
       if (exact.length > 0) {
         rows = rows.filter((r) =>
           exact.every((p) => p === r.publisherKeyId || p === r.entryKey),
