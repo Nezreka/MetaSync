@@ -37,7 +37,8 @@ file path, or a listening record off the user's machine.
 All reads are `GET`s against SoulSync's API v1 with the user's SoulSync
 API key (`sk_…`, header `Authorization: Bearer …`), made by
 `node/metasync_node/soulsync.py`. The node reads **four** endpoints, plus
-a fifth only when the user has turned listening signals on:
+a fifth only when the user has turned listening signals on, and a sixth
+only when they have turned track listening on:
 
 | Endpoint | Fields the node actually uses | Used for |
 |---|---|---|
@@ -46,6 +47,7 @@ a fifth only when the user has turned listening signals on:
 | `GET /api/v1/library/albums` (paged, 200/page) | per album: `musicbrainz_release_id`, `created_at` | `import_keep`, `recent_add`, the library snapshot sets behind churn |
 | `GET /api/v1/library/download-activity?since=<week start>&until=<week end>` | per album: `musicbrainz_release_id`, `completed_downloads`, `completed_since`, `first_downloaded_at`, `last_downloaded_at` | `download_grab`, `download_churn` history |
 | `GET /api/v1/library/listening-activity?since=<week start>&until=<week end>` — **only with `share_listening` on** | per album: `musicbrainz_release_id`, `plays`, `distinct_tracks`, `distinct_days` (SoulSync's shared listening pile only) | `listen_album` |
+| `GET /api/v1/library/listening-track-activity?since=<week start>&until=<week end>` — **only with `share_listen_tracks` on** | per track: `musicbrainz_recording_id`, `plays`, `distinct_days` (SoulSync's shared listening pile only) | `listen_track` |
 
 Notes that matter for review:
 
@@ -74,7 +76,7 @@ Notes that matter for review:
   in diagnostics, and a truncated library read disables churn for
   that run and does not rotate the churn snapshots.
 
-## 2. The eight signals — exact rules
+## 2. The nine signals — exact rules
 
 Computed by `node/metasync_node/signals.py::compute_signals`, purely
 from the §1 reads plus the node's own state (§6). All signals are
@@ -97,6 +99,7 @@ window's end.
 | `download_grab` | release-group MBID | download-activity row has `completed_since ≥ 1` (SoulSync counted completions at/after the week start the node passed), the release resolves, **and the group produced no `recent_add` this run** — disjoint by construction |
 | `download_churn` | release-group MBID | **opt-in only** (§7). Group is in the node's accumulated download history with a first download 14+ days before the week's end, was present in the library snapshot from two **weeks** ago, and is absent from last week's snapshot **and** this one (two consecutive weekly absences), on a **complete** library read |
 | `listen_album` | release-group MBID | **opt-in only** (§7). At least **3 distinct tracks** of the album were played in the report week (SoulSync's shared listening pile); at most the **50** most-played such albums per report (DESIGN-LISTEN-SIGNALS.md) |
+| `listen_track` | recording MBID | **opt-in only, under its own switch** (§7). The track was played on at least **2 distinct days** in the report week (SoulSync's shared listening pile); at most the **50** most-played such tracks per report (DESIGN-LISTEN-TRACK-SIGNALS.md) |
 
 **Bulk rule.** More than 500 of one event type (`watchlist_add`,
 `wishlist_add`, `import_keep`, `recent_add`, `download_grab`,
@@ -144,12 +147,12 @@ everyone (§9). It is never stored per node.
 Server-side validation (`src/sin/logic.ts::validateReport`) is strict:
 the body may contain **exactly** `week`, `token`, `signals`, and the
 optional `churn_optin` (which must be `true` when present); each
-signal exactly `type` and `mbid`; `type` must be one of the eight;
+signal exactly `type` and `mbid`; `type` must be one of the nine;
 `mbid` must be UUID-shaped; `week` must be a real ISO week **and an open one**: the week that just
 closed, or the current week (`openReportWeeks`), so nobody can backfill
 an old week or pre-stuff a future one; `token` must be 16–128 chars of
 `[A-Za-z0-9_-]`. Caps: **5,000 signals**, **1,000 per type**, **100
-`listen_album`**, and **1 MB** per report. A report over a cap is
+`listen_album`**, **100 `listen_track`**, and **1 MB** per report. A report over a cap is
 refused, not trimmed. Unknown fields, extra keys inside a signal, or
 a title/artist field smuggled into a signal are all 400s. (The unit
 tests pin the "a signal carrying a title is rejected" case.)
@@ -171,9 +174,12 @@ User-Agent: the node's configured UA (`metasync_node/config.py`).
 
 **From the composer** (`src/sin/mb.ts`):
 `GET /ws/2/release-group/<mbid>?inc=artists+genres+releases`, then the
-earliest Official release's track list, and
+earliest Official release's track list,
 `GET /ws/2/artist/<mbid>?inc=genres+release-groups` for breakout
-picks. Paced at ≥ 1,100 ms, UA
+picks, and `GET /ws/2/recording/<mbid>?inc=artists+releases` for the
+network items of the Top Tracks chart (§9) — the recording's title and
+artist credit, plus its earliest Official release for the album name
+and cover. Paced at ≥ 1,100 ms, UA
 `MetaSync/0.2 (composer; contact admin@ssync.net)`, per-pass fetch
 budget (default 40, max 200). Results are cached permanently in
 `mb_resolutions` (§8). Cover art is **not fetched** — only a
@@ -187,11 +193,13 @@ album's tracklist, taken from MusicBrainz's public catalogue. The answer is
 ListenBrainz's catalogue-wide listen and listener counts per recording,
 used to pick the album's most popular tracks for the playlists (§9).
 A fourth public read, `GET /1/stats/sitewide/recordings?range=week`,
-is ListenBrainz's weekly song chart, behind **Top Tracks · from
-ListenBrainz** (§9).
+is ListenBrainz's weekly song chart, behind the public fill of the
+**Top Tracks** chart (§9).
 Once per album, cached in its `mb_resolutions` bundle (`topTrackIds`). No
 node ever talks to ListenBrainz for this, and nothing in the request came
-from a SIN user: SIN collects no track-level data at all.
+from a SIN user: the recording MBIDs are catalogue IDs from a charted
+album's MusicBrainz tracklist, not the `listen_track` signal (§2),
+which is counted at the pool and never sent to ListenBrainz.
 
 **ListenBrainz public charts, from the composer only**
 (`src/sin/public-charts.ts`): `GET /1/stats/sitewide/release-groups?range=week&count=1000`
@@ -287,8 +295,8 @@ typically `./data`). Files (`node/metasync_node/store.py`,
     install itself);
   - `pools`: list of `{id, name, url, api_key, role, enabled}` — the
     raw pool key lives here (it must, to present at exchange);
-  - `dry_run` (default **on**), `share_churn` and `share_listening`
-    (both default **off**, §7);
+  - `dry_run` (default **on**), `share_churn`, `share_listening` and
+    `share_listen_tracks` (all default **off**, §7);
   - `ui_password_hash` (werkzeug hash of the node's local admin
     password), `local_api_key_hash` / `local_api_key_prefix` /
     `local_api_key_created_at` (§11).
@@ -347,6 +355,15 @@ counts for the one week, from the shared listening pile only. A profile
 that keeps its own pile is never included. The node turns those counts
 into the binary, thresholded, capped signal of §2. The full privacy
 design is DESIGN-LISTEN-SIGNALS.md.
+`listen_track` has its own switch again, `share_listen_tracks` ("Share
+track listening signals (optional)", dashboard or
+`METASYNC_SHARE_LISTEN_TRACKS`), **default off**, separate from
+`share_listening` on purpose: an install that opted in to album
+listening has not opted in to track listening. With it off the §1
+track endpoint is never called. With it on, SoulSync returns per-track
+counts for the one week, from the shared listening pile only, and the
+node applies the 2-day threshold and the 50 cap of §2. The full
+privacy design is DESIGN-LISTEN-TRACK-SIGNALS.md.
 
 Standing rule: new signal types never activate silently on existing
 nodes — base-set additions ship announced and visible in the payload
@@ -367,7 +384,7 @@ Schema: `src/sin/schema.ts`, migrations `db/migrations/0001`–`0010`.
 | `portal_keys` | `id`, `user_id`, `key_hash`, `key_prefix`, `label`, `last_used_at`, `expires_at`, `created_at`, `updated_at`, `revoked_at`, `bound_node_id`, `bound_node_public_key`, `bound_at`, `pending_node_id`, `pending_node_public_key`, `pending_requested_at` | Pool keys (§10). Only `sha256(API_KEY_PEPPER + raw_key)` is stored; the raw key exists only on the user's machine. `user_id` exists in the table but **SIN function code never selects or returns it** (privacy rule P3); the portal app is the only reader of that column. |
 | `sin_request_nonces` | `node_id`, `nonce_hash`, `expires_at` | Replay defence (§5). Hashes only, no bodies, no report content; rows expire with the ±5-minute window and are deleted opportunistically. |
 | `canonical_playlists` | `week`, `key`, `name`, `tracks` (jsonb), `published_at` (PK = week+key) | The published charts (§9). `tracks` is the Spotify-shaped subset: per track `{id (MusicBrainz recording MBID), name, artists: [{name}], album: {name, images: [{url}]}, duration_ms?, image_url}`. |
-| `mb_resolutions` | `mbid`, `kind`, `bundle` (jsonb), `resolved_at` | Composer's permanent MusicBrainz cache. Release-group bundle: `{mbid, kind, title, artistName, artistMbid?, genre?, year?, tracks, topTrackIds?}` (`topTrackIds`: up to 5 most popular recordings, from ListenBrainz; a playlist uses 2); artist bundle: `{mbid, kind, name, genre?, releaseGroupMbids}`. **Public catalogue data only** — nothing in it came from a user. |
+| `mb_resolutions` | `mbid`, `kind`, `bundle` (jsonb), `resolved_at` | Composer's permanent MusicBrainz cache. Release-group bundle: `{mbid, kind, title, artistName, artistMbid?, genre?, year?, tracks, topTrackIds?}` (`topTrackIds`: up to 5 most popular recordings, from ListenBrainz; a playlist uses 2); artist bundle: `{mbid, kind, name, genre?, releaseGroupMbids}`; recording bundle: `{mbid, kind, title, artistName, artistMbid?, releaseName?, releaseMbid?, releaseGroupMbid?, track}` (`track`: the playlist form of the recording, built once at resolution). **Public catalogue data only** — nothing in it came from a user. |
 
 ## 9. Aggregation and composition — how counts become charts
 
@@ -441,10 +458,23 @@ inputs are `aggregates` only — composition never reads raw reports.
   public-filled chart carries the same honest name ("Trending: Rock ·
   from ListenBrainz"). Album charts hold 25 albums; every playlist caps
   at 50 tracks (`CHART_MAX_TRACKS`).
-- **Top Tracks · from ListenBrainz**: ListenBrainz's public weekly song
-  chart, top 50, at most 2 songs per artist (one fan base can otherwise
-  fill it). Always public: SIN collects no track-level signal, so there
-  is no network version to replace it.
+- **Top Tracks**: the week's `listen_track` counts first — the top 50
+  recordings at or above k, resolved through MusicBrainz recording
+  lookups (§4) — with ListenBrainz's public weekly song chart filling
+  the slots the network leaves empty, skipping recordings the network
+  already placed. At most 2 songs per artist across the whole merged
+  chart (one fan base can otherwise fill it), counted by first artist
+  MBID, falling back to the artist name. The name follows the same
+  sourced-name convention as the filled album charts, with the base
+  name "Top Tracks in SoulSync": pure network → "Top Tracks in
+  SoulSync"; mixed → "Top Tracks · SoulSync + ListenBrainz"; all
+  public → "Top Tracks · from ListenBrainz" (its old name, unchanged).
+  Publish discipline mirrors the album charts: a network recording
+  that has not resolved yet holds the chart pending, while public
+  rows never block; a pass where neither source yields a track
+  publishes nothing and withdraws nothing. At today's network size
+  few tracks clear k in a week, so the chart stays mostly
+  ListenBrainz for a while — the fill is the honest part.
 
 **Cold-start fill** (`fillFromPublic`, `chartDisplayName`): until the
 network can fill them, **Trending** and **Just Landed** take
@@ -556,6 +586,7 @@ official node's admin credential), `API_KEY_PEPPER`,
 `AUTH_GITHUB_SECRET`, `ADMIN_EMAILS`, `POOL_URL`. Node env
 (bootstrap only; the settings file wins afterwards): `SOULSYNC_URL`,
 `SOULSYNC_API_KEY`, `METASYNC_DRY_RUN`, `METASYNC_SHARE_CHURN`,
+`METASYNC_SHARE_LISTENING`, `METASYNC_SHARE_LISTEN_TRACKS`,
 `METASYNC_STATE_DIR`, plus pool seeding via `default_pool_from_env`.
 
 ## 13. What comes back to the user
@@ -598,7 +629,9 @@ downloaded. It was removed before any chart had published.
 Listening history, play counts, play times, last-played data of any
 kind (the opt-in `listen_album` is one bit per album per week, for at
 most 50 albums, and the node reads it as weekly per-album counts that
-never leave the machine — §2, §7) · track
+never leave the machine — §2, §7; the opt-in `listen_track` is one
+bit per track per week, for at most 50 tracks, and the node reads it
+as weekly per-track counts that never leave the machine — §2, §7) · track
 titles / artist names / album names **as user data** (titles exist
 only inside `mb_resolutions` / `canonical_playlists`, sourced from
 MusicBrainz's public catalogue, identical for every user) · file
