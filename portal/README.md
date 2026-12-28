@@ -22,8 +22,15 @@ Design docs (in the parent directory):
   check. First sign-in creates the account; emails on `ADMIN_EMAILS`
   are promoted to admin (roll-call's bootstrap).
 - **Dashboard** (`/dashboard`) — the pool URL (from `POOL_URL` env)
-  with a copy button, plus connection status derived from your keys'
-  `last_used_at` ("last check-in").
+  with a copy button, a stat row (active keys, last check-in, pool
+  status), plus connection status derived from your keys'
+  `last_used_at` ("last check-in"). The dashboard shell has a grouped
+  sidebar on desktop and a top bar + drawer on mobile. Its **Network**
+  group holds two planned sections, **Discover** (`/dashboard/discover`,
+  the public-playlist directory) and **Identify**
+  (`/dashboard/identify`, "what song is this") — today they are honest
+  coming-soon placeholder pages with no data behind them; the features
+  replace them in place when they land.
 - **Keys** (`/dashboard/keys`) — list (label, prefix, status, created,
   last used), create with **show-once** reveal, revoke, and regenerate
   (atomic create + revoke). Max **5 active keys** per account — one per

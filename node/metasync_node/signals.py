@@ -57,6 +57,7 @@ from .weekutil import iso_week_string, parse_iso
 SIGNAL_TYPES = (
     "watchlist_add", "wishlist_add", "import_keep", "hunt_demand",
     "recent_add", "download_grab", "download_churn", "listen_album",
+    "listen_track",
 )
 
 # Event signals: more than this many of one type in a week is a bulk
@@ -79,6 +80,13 @@ HUNT_DEMAND_LIMIT = 500
 # a report carries at most LISTEN_LIMIT albums (the most played).
 LISTEN_MIN_DISTINCT_TRACKS = 3
 LISTEN_LIMIT = 50
+# listen_track (DESIGN-LISTEN-TRACK-SIGNALS.md): a track counts as
+# listened when it was played on at least this many DISTINCT DAYS in
+# the week (one day of plays, however many, is a single sitting and
+# never leaves the machine), and a report carries at most
+# LISTEN_TRACK_LIMIT tracks (the most played).
+LISTEN_TRACK_MIN_DAYS = 2
+LISTEN_TRACK_LIMIT = 50
 
 KEEP_AFTER = timedelta(days=14)
 HUNT_AFTER = timedelta(days=7)
@@ -97,6 +105,17 @@ WISHLIST_RG_MBID_KEYS = (
 
 def is_uuid_shape(value: Any) -> bool:
     return isinstance(value, str) and bool(_UUID_SHAPE.match(value))
+
+
+def _count(value: Any) -> int:
+    """A count off the wire, or 0 when it is not a number. SoulSync's
+    aggregates are ints, but a malformed row must cost that row its
+    counts, never the whole report: an exception here would abort
+    every signal type for the week, on every retry."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def wishlist_release_group_mbid(track: dict[str, Any]) -> str | None:
@@ -148,11 +167,14 @@ def compute_signals(
     share_churn: bool = False,
     library_complete: bool = True,
     listening: list[dict[str, Any]] | None = None,
+    listening_tracks: list[dict[str, Any]] | None = None,
     first_seen: dict[str, str] | None = None,
     late_pending: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """The signals for the closed week starting at ``week_start`` (a UTC
-    Monday 00:00). ``listening`` is None unless the user opted in.
+    Monday 00:00). ``listening`` is None unless the user opted in to
+    album listening, ``listening_tracks`` None unless they opted in to
+    track listening (a separate switch, on purpose).
     ``first_seen`` (group -> earliest created_at seen) and ``late_pending``
     are the node's own memory from earlier runs (GAP-1, GAP-3); the
     result carries the updated versions for the caller to store."""
@@ -361,9 +383,9 @@ def compute_signals(
             rg = release_to_group.get(release_id.lower())
             if not rg:
                 continue
-            plays = int(row.get("plays") or 0)
-            tracks = int(row.get("distinct_tracks") or 0)
-            days = int(row.get("distinct_days") or 0)
+            plays = _count(row.get("plays"))
+            tracks = _count(row.get("distinct_tracks"))
+            days = _count(row.get("distinct_days"))
             # Two editions of one album sum into their group.
             p, t, d = by_group.get(rg, (0, 0, 0))
             by_group[rg] = (p + plays, t + tracks, max(d, days))
@@ -375,6 +397,43 @@ def compute_signals(
         qualified.sort(key=lambda item: (-item[1][0], -item[1][2], item[0]))
         for rg, _stats in qualified[:LISTEN_LIMIT]:
             add("listen_album", rg)
+
+    # listen_track — opt-in only, under its OWN switch (the caller passes
+    # ``listening_tracks`` only when share_listen_tracks is on; opting in
+    # to album listening never opted anyone in to this). The endpoint's
+    # rows arrive keyed by recording MBID, so there is no release-group
+    # bridge: a track qualifies when it was played on at least
+    # LISTEN_TRACK_MIN_DAYS distinct days, and a report carries at most
+    # the LISTEN_TRACK_LIMIT most-played such tracks.
+    listen_track_candidates = 0
+    if listening_tracks is not None:
+        # Aggregate by recording first: one recording can arrive on
+        # more than one row (the same song on two library tracks), and
+        # the cap counts recordings, not rows — an unaggregated
+        # duplicate would eat two cap slots for one song. Plays sum;
+        # days take the max, the conservative read (the true union of
+        # days is unknowable from aggregates), mirroring how album
+        # rows sum into their group above.
+        by_recording: dict[str, tuple[int, int]] = {}
+        for row in listening_tracks:
+            mbid = row.get("musicbrainz_recording_id")
+            if not is_uuid_shape(mbid):
+                continue
+            key = mbid.lower()
+            plays, days = by_recording.get(key, (0, 0))
+            by_recording[key] = (
+                plays + _count(row.get("plays")),
+                max(days, _count(row.get("distinct_days"))),
+            )
+        qualified_tracks = [
+            (mbid, plays, days)
+            for mbid, (plays, days) in by_recording.items()
+            if days >= LISTEN_TRACK_MIN_DAYS
+        ]
+        listen_track_candidates = len(qualified_tracks)
+        qualified_tracks.sort(key=lambda item: (-item[1], -item[2], item[0]))
+        for mbid, _plays, _days in qualified_tracks[:LISTEN_TRACK_LIMIT]:
+            add("listen_track", mbid)
 
     # Binary per node per item per week, then the bulk rules.
     bulk_suppressed: dict[str, int] = {}
@@ -411,6 +470,9 @@ def compute_signals(
             "listening_shared": listening is not None,
             "listen_candidates": listen_candidates,
             "listen_sent": fired("listen_album"),
+            "listening_tracks_shared": listening_tracks is not None,
+            "listen_track_candidates": listen_track_candidates,
+            "listen_track_sent": fired("listen_track"),
             "bulk_suppressed": bulk_suppressed,
             "library_groups_now": len(current_groups),
             "late_matched": late_fired,

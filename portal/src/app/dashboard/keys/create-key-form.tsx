@@ -3,14 +3,18 @@
 import { useState } from 'react'
 import { createKeyAction } from './actions'
 import { CopyButton } from '@/components/copy-button'
+import { IconLock } from '@/components/icons'
 
 export function RawKeyReveal({ rawKey, onDismiss }: { rawKey: string; onDismiss: () => void }) {
   const [copied, setCopied] = useState(false)
   return (
     <div className="rounded-xl border border-amber-400/30 bg-amber-400/[0.06] p-5">
-      <p className="text-sm font-medium text-amber-200">
-        This is the only time you&apos;ll see this key. Store it in your
-        MetaSync node now — lost it? Regenerate: the old one stops working.
+      <p className="flex gap-2.5 text-sm font-medium text-amber-200">
+        <IconLock className="mt-0.5 h-4 w-4 shrink-0" />
+        <span>
+          This is the only time you&apos;ll see this key. Store it in your
+          MetaSync node now — lost it? Regenerate: the old one stops working.
+        </span>
       </p>
       <div className="mt-3 flex items-center gap-3">
         <code className="flex-1 break-all rounded-lg bg-black/50 px-3 py-2.5 font-mono text-sm text-white">
@@ -78,7 +82,7 @@ export default function CreateKeyForm() {
           onChange={(e) => setLabel(e.target.value)}
           placeholder="e.g. NAS, living-room PC"
           maxLength={64}
-          className="mt-1.5 w-full rounded-[10px] border border-white/10 bg-black/40 px-3 py-2 text-sm text-white placeholder:text-white/25 focus:border-[#1ed760]/60 focus:outline-none"
+          className="input-field mt-1.5"
         />
       </div>
 

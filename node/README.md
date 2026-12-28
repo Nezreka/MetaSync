@@ -68,6 +68,9 @@ labelled legacy direct-key development fallback; any other pool that
 - **Drop signals and listening signals are OFF** until you turn them on
   (dashboard, or `METASYNC_SHARE_CHURN` / `METASYNC_SHARE_LISTENING`).
   With listening off, the node never reads your listening history.
+  Track listening is a third, separate switch (`METASYNC_SHARE_LISTEN_TRACKS`),
+  also off by default: with it off, the node never reads per-track
+  listening either.
 - Daily playlist refresh.
 - User nodes only push their report and pull pool data; publishing the
   shared playlist data is reserved for the official MetaSync

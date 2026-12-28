@@ -77,6 +77,101 @@ def check_pool_url(url: str, *, allow_insecure: bool = False) -> None:
         )
 
 
+def _js_string_length(value: str) -> int:
+    """Length the way JavaScript (and therefore the SIN validator)
+    counts it: UTF-16 code units, not Unicode code points. An
+    astral character (most emoji) is 1 to Python's len() but 2 to
+    JS .length, so a 21-emoji genre is 21 chars here and 42 at SIN
+    — measuring the Python way would let through fields SIN then
+    rejects. surrogatepass keeps a lone surrogate (possible in
+    pool-supplied JSON) countable as the 1 unit JS sees."""
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _clean_catalog_string_list(value: Any, max_items: int, max_chars: int,
+                               *, lowercase: bool = False) -> list[str] | None:
+    """Normalize a genres/user_tags-style field from a pool result.
+
+    Returns the cleaned list (trimmed, blanks dropped, deduped
+    preserving order, optionally lowercased) when the value is a list
+    of strings whose cleaned form fits the caps; None when the field
+    is malformed (not a list, a non-string item, or over a cap after
+    cleaning) and must be dropped."""
+    if not isinstance(value, list):
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().lower() if lowercase else raw.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    if len(out) > max_items or any(_js_string_length(v) > max_chars for v in out):
+        return None
+    return out
+
+
+def _is_valid_catalog_search_item(item: Any) -> bool:
+    """Shape-check one merged catalog search result from a pool.
+
+    Pools are remote servers; their results are rendered by SoulSync,
+    so an item is kept only if it is an object with string
+    name/owner_name, mode mirror|stream, an integer track_count
+    (bool is not an int here), tracks a list, and a share_url that
+    is an http(s) URL without userinfo (a user:pass@host URL would
+    smuggle credentials into a public listing).
+
+    The genres/user_tags fields are softer: a malformed one loses
+    the FIELD, never the whole entry. A clean list (genres: at most
+    3 strings of at most 40 chars; user_tags: at most 8 of at most
+    24, after trim/lowercase normalization) is kept in normalized
+    form; anything else is deleted from the item in place."""
+    if not isinstance(item, dict):
+        return False
+    if not isinstance(item.get("name"), str) or not isinstance(item.get("owner_name"), str):
+        return False
+    if item.get("mode") not in ("mirror", "stream"):
+        return False
+    track_count = item.get("track_count")
+    if not isinstance(track_count, int) or isinstance(track_count, bool):
+        return False
+    if not isinstance(item.get("tracks"), list):
+        return False
+    share_url = item.get("share_url")
+    if not isinstance(share_url, str):
+        return False
+    try:
+        parsed = urlparse(share_url)
+        # Attribute access can also raise on malformed URLs.
+        url_ok = (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+    if not url_ok:
+        return False
+    # Soft fields: keep a clean list in normalized form, drop a
+    # malformed field entirely (see the docstring).
+    for field, max_items, max_chars, lowercase in (
+        ("genres", 3, 40, False),
+        ("user_tags", 8, 24, True),
+    ):
+        if field in item:
+            cleaned = _clean_catalog_string_list(
+                item[field], max_items, max_chars, lowercase=lowercase)
+            if cleaned is None:
+                del item[field]
+            else:
+                item[field] = cleaned
+    return True
+
+
 class PairingError(Exception):
     """A pairing request cannot proceed; details are intentionally generic."""
 
@@ -119,6 +214,7 @@ class NodeService:
                 ("METASYNC_DRY_RUN", "dry_run"),
                 ("METASYNC_SHARE_CHURN", "share_churn"),
                 ("METASYNC_SHARE_LISTENING", "share_listening"),
+                ("METASYNC_SHARE_LISTEN_TRACKS", "share_listen_tracks"),
                 ("METASYNC_META_ANSWERING", "meta_answering"),
             )
             for name, key in switches:
@@ -603,6 +699,18 @@ class NodeService:
                 listening = client.listening_activity(week_start.isoformat(), week_end.isoformat())
             except Exception as err:  # noqa: BLE001 — same rule as downloads: an older SoulSync without the endpoint just sends no listening signals.
                 listening_error = str(err)
+        # Track listening is a separate opt-in from album listening, with
+        # the same rule: its switch off means the endpoint is never called
+        # (DESIGN-LISTEN-TRACK-SIGNALS.md §5).
+        share_listen_tracks = bool(self.store.settings.get("share_listen_tracks", False))
+        listening_tracks: list[dict[str, Any]] | None = None
+        listening_tracks_error: str | None = None
+        if share_listen_tracks:
+            emit({"phase": "listening-tracks", "detail": "Reading last week's per-track listening counts from SoulSync", "page": None, "pages_total": None})
+            try:
+                listening_tracks = client.listening_track_activity(week_start.isoformat(), week_end.isoformat())
+            except Exception as err:  # noqa: BLE001 — same rule as listening: an older SoulSync without the endpoint just sends no track signals.
+                listening_tracks_error = str(err)
         emit({"phase": "resolving", "detail": "Matching albums to MusicBrainz release groups", "page": None, "pages_total": None})
         # This week's work first: download and listening rows, then the
         # albums whose signals depend on this week (landed in it, crossing
@@ -666,6 +774,7 @@ class NodeService:
             share_churn=bool(self.store.settings.get("share_churn", False)),
             library_complete=not albums_truncated,
             listening=listening,
+            listening_tracks=listening_tracks,
             first_seen=self.store.state.get("library_first_seen") or {},
             late_pending=self.store.state.get("late_pending") or {},
         )
@@ -680,6 +789,10 @@ class NodeService:
             result["diagnostics"]["downloads_error"] = downloads_error
         if listening_error:
             result["diagnostics"]["listening_error"] = listening_error
+        if share_listen_tracks:
+            result["diagnostics"]["listening_tracks_available"] = listening_tracks is not None
+        if listening_tracks_error:
+            result["diagnostics"]["listening_tracks_error"] = listening_tracks_error
         # Record the snapshot only on a complete read: a partial picture
         # must never become the "proof" that an album is gone.
         if not albums_truncated:
@@ -1046,6 +1159,125 @@ class NodeService:
                     "tracks": tracks,
                 })
         return {"week": week, "playlists": playlists}
+
+    # -- public playlist catalog (playlist sharing phase 3) ----------------
+    def local_catalog_publish(self, entry: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/catalog/publish: forward SoulSync's catalog entry
+        to every enabled pool. Each pool scopes the write to this node's
+        publisher identity, so the fan-out can only ever write OUR
+        entries. At least one pool accepting is a success; per-pool
+        outcomes ride along either way."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(entry, dict) or not str(entry.get("entry_key") or ""):
+            return {"ok": False, "error": "entry_key_required"}, 400
+        outcomes: list[dict[str, Any]] = []
+        first_error: str | None = None
+        first_coded_error: str | None = None
+        accepted = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                client.publish_catalog_entry(entry)
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                accepted = True
+            except Exception as err:
+                outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                if first_error is None:
+                    first_error = str(err)
+                # A pool's machine-readable error code (e.g. SIN's
+                # "publish_cap_reached") outranks an earlier pool's
+                # human message: SoulSync turns codes into user
+                # words on its side, and a network failure on pool 1
+                # must not mask pool 2's coded refusal. The FIRST
+                # coded error wins among coded failures.
+                if first_coded_error is None and isinstance(err, PoolError) and err.code:
+                    first_coded_error = err.code
+        if accepted:
+            return {"ok": True, "pools": outcomes}, 200
+        return {
+            "ok": False,
+            "error": first_coded_error or first_error or "publish_failed",
+            "pools": outcomes,
+        }, 502
+
+    def local_catalog_unpublish(self, entry_key: str) -> tuple[dict[str, Any], int]:
+        """POST /local/catalog/unpublish: remove our entry from every
+        enabled pool. A pool answering 404 counts as success — the
+        entry is already gone there, which is the desired end state.
+        Unlike publish (where one accepting pool is a real success),
+        unpublish succeeds only when EVERY pool is success-or-404:
+        reporting ok while a pool still serves the entry because it
+        hard-failed would tell SoulSync the playlist is gone when it
+        is still public somewhere."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not entry_key:
+            return {"ok": False, "error": "entry_key_required"}, 400
+        outcomes: list[dict[str, Any]] = []
+        first_error: str | None = None
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                client.unpublish_catalog_entry(entry_key)
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+            except PoolNotAvailable:
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+            except Exception as err:
+                outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                if first_error is None:
+                    first_error = str(err)
+        if first_error is None:
+            return {"ok": True, "pools": outcomes}, 200
+        return {"ok": False, "error": first_error or "unpublish_failed", "pools": outcomes}, 502
+
+    def local_catalog_search(self, q: str, limit: int, offset: int,
+                             genre: str = "", tag: str = "") -> tuple[dict[str, Any], int]:
+        """GET /local/catalog/search: query every enabled pool, merge
+        the results (each pool's own freshest-first order preserved),
+        validate each item (pools are remote; see
+        _is_valid_catalog_search_item — invalid items are dropped),
+        and dedupe by (share_url, publisher_fingerprint): the same
+        public playlist published by the same publisher to more than
+        one pool is one result, but two different publishers sharing
+        one share_url are two results."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        results: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        errors: dict[str, str] = {}
+        first_error: str | None = None
+        answered = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                body = client.search_catalog(q, limit, offset, genre, tag)
+            except Exception as err:
+                errors[str(pool["id"])] = str(err)
+                if first_error is None:
+                    first_error = str(err)
+                continue
+            answered = True
+            for item in body.get("results") or []:
+                if not _is_valid_catalog_search_item(item):
+                    continue
+                dedupe_key = (
+                    str(item.get("share_url") or ""),
+                    str(item.get("publisher_fingerprint") or ""),
+                )
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                results.append(item)
+        if not answered:
+            return {"ok": False, "error": first_error or "search_failed", "results": []}, 502
+        out: dict[str, Any] = {"results": results}
+        if errors:
+            out["errors"] = errors
+        return out, 200
 
     # -- metadata network (relay transport, DESIGN-METADATA.md section 10) --
     def _meta_relay_url(self) -> str:
@@ -1803,6 +2035,7 @@ class NodeService:
             "dry_run": self.dry_run,
             "share_churn": bool(settings.get("share_churn", False)),
             "share_listening": bool(settings.get("share_listening", False)),
+            "share_listen_tracks": bool(settings.get("share_listen_tracks", False)),
             "current_week": iso_week_string(datetime.now(timezone.utc)),
             "report_week": iso_week_string(closed_week_start(datetime.now(timezone.utc))),
             "soulsync_connected": bool((settings.get("soulsync") or {}).get("url")),

@@ -9,6 +9,7 @@ import {
   unbindNodeAction,
 } from './actions'
 import { RawKeyReveal } from './create-key-form'
+import { IconAlert } from '@/components/icons'
 
 export interface KeyBindingData {
   state: 'unbound' | 'pending' | 'bound'
@@ -94,7 +95,7 @@ export default function KeyRow({ keyData }: { keyData: KeyRowData }) {
           <div className="flex items-center gap-2.5">
             <h3 className="truncate text-base font-semibold text-white">{keyData.label}</h3>
             <span
-              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                 keyData.status === 'active'
                   ? 'bg-emerald-400/10 text-emerald-300'
                   : keyData.status === 'revoked'
@@ -102,11 +103,22 @@ export default function KeyRow({ keyData }: { keyData: KeyRowData }) {
                     : 'bg-white/10 text-white/50'
               }`}
             >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  keyData.status === 'active'
+                    ? 'bg-emerald-300'
+                    : keyData.status === 'revoked'
+                      ? 'bg-red-300'
+                      : 'bg-white/40'
+                }`}
+              />
               {keyData.status}
             </span>
           </div>
-          <p className="mt-1.5 font-mono text-sm text-white/50">
-            {keyData.keyPrefix}••••••••
+          <p className="mt-2">
+            <span className="rounded-md bg-black/40 px-2 py-1 font-mono text-[13px] text-white/60">
+              {keyData.keyPrefix}••••••••
+            </span>
           </p>
           <p className="mt-1.5 text-xs text-white/35">
             Created {formatDate(keyData.createdAt)}
@@ -174,7 +186,8 @@ export default function KeyRow({ keyData }: { keyData: KeyRowData }) {
           passes to the ONE MetaSync bound to this key. */}
       {keyData.binding.state === 'pending' ? (
         <div className="mt-4 rounded-xl border border-amber-400/30 bg-amber-400/[0.06] p-4">
-          <p className="text-sm font-medium text-amber-200">
+          <p className="flex items-center gap-2 text-sm font-medium text-amber-200">
+            <IconAlert className="h-4 w-4 shrink-0" />
             A MetaSync is asking to bind to this key
           </p>
           <p className="mt-1.5 text-sm leading-relaxed text-white/60">
@@ -220,10 +233,13 @@ export default function KeyRow({ keyData }: { keyData: KeyRowData }) {
         </div>
       ) : keyData.binding.state === 'bound' ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/30 px-4 py-3">
-          <p className="text-sm text-white/60">
-            <span className="text-[#4ade80]">●</span> MetaSync bound · fingerprint{' '}
+          <p className="flex items-center gap-2 text-sm text-white/60">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[#4ade80]" />
+            <span>
+              MetaSync bound · fingerprint{' '}
             <span className="font-mono text-white">{keyData.binding.boundFingerprint}</span>
             {keyData.binding.boundAt ? ` · since ${formatDate(keyData.binding.boundAt)}` : ''}
+            </span>
           </p>
           {isActive && (
             <button

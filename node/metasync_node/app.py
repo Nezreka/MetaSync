@@ -28,6 +28,7 @@ MACHINE_POST_PATHS = frozenset({
     "/local/pair/request", "/local/pair/claim",
     "/local/handoff/pool-key", "/local/disconnect",
     "/local/meta/preview", "/local/meta/query",
+    "/local/catalog/publish", "/local/catalog/unpublish",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -337,6 +338,39 @@ def create_app(service: NodeService) -> Flask:
         # Offers only: SoulSync shows them as playlists a person can open.
         return service.local_charts()
 
+    @app.post("/local/catalog/publish")
+    @local_key_required
+    def local_catalog_publish():
+        # SoulSync shares one of its playlists publicly: the entry JSON
+        # is forwarded to every enabled pool, which scopes the write to
+        # this node's publisher identity.
+        payload, status = service.local_catalog_publish(_json_body())
+        return payload, status
+
+    @app.post("/local/catalog/unpublish")
+    @local_key_required
+    def local_catalog_unpublish():
+        body = _json_body()
+        payload, status = service.local_catalog_unpublish(
+            str(body.get("entry_key") or ""))
+        return payload, status
+
+    @app.get("/local/catalog/search")
+    @local_key_required
+    def local_catalog_search():
+        # SoulSync browses the public catalog: every enabled pool is
+        # queried and the merged results dedupe by share_url.
+        limit = request.args.get("limit", default=20, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        payload, status = service.local_catalog_search(
+            request.args.get("q", ""),
+            20 if limit is None else limit,
+            0 if offset is None else offset,
+            request.args.get("genre", ""),
+            request.args.get("tag", ""),
+        )
+        return payload, status
+
     @app.post("/local/disconnect")
     @local_key_required
     def local_disconnect():
@@ -396,6 +430,14 @@ def create_app(service: NodeService) -> Flask:
         store.settings["share_listening"] = request.form.get("share_listening") == "on"
         store.save_settings()
         flash(f"Listening signals are now {'ON' if store.settings['share_listening'] else 'OFF'}.", "ok")
+        return redirect(url_for("dashboard"))
+
+    @app.post("/actions/share-listen-tracks")
+    @login_required
+    def action_share_listen_tracks():
+        store.settings["share_listen_tracks"] = request.form.get("share_listen_tracks") == "on"
+        store.save_settings()
+        flash(f"Track listening signals are now {'ON' if store.settings['share_listen_tracks'] else 'OFF'}.", "ok")
         return redirect(url_for("dashboard"))
 
     @app.post("/actions/share-churn")

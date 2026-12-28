@@ -7,7 +7,7 @@
  * Privacy invariants baked in here (see README / SIDECAR-ARCHITECTURE-SKETCH.md §2):
  * - Signals are keyed ONLY by MusicBrainz IDs. SoulID is NOT used by SIN —
  *   SoulID belongs exclusively to the metadata MetaSync service.
- * - Exactly eight signal types exist. Anything else is rejected.
+ * - Exactly nine signal types exist. Anything else is rejected.
  * - Contributions are binary: one node can contribute at most 1 per
  *   (week, signal, MBID), and one report per approved node is accepted
  *   per week (the claim is the server's: reportClaimForKey).
@@ -43,8 +43,13 @@ export const MAX_SIGNALS_PER_TYPE = 1_000;
  *  node sends at most its top 50 albums of the week (DESIGN-LISTEN-SIGNALS.md). */
 export const MAX_LISTEN_SIGNALS = 100;
 
-/** The only eight signal types SIN accepts (DESIGN-DOWNLOAD-SIGNALS.md,
- *  DESIGN-LISTEN-SIGNALS.md). */
+/** listen_track is sharper still — fifty specific songs say more than
+ *  fifty albums — so it gets the same tight cap: the node sends at most
+ *  its top 50 tracks of the week (DESIGN-LISTEN-TRACK-SIGNALS.md). */
+export const MAX_LISTEN_TRACK_SIGNALS = 100;
+
+/** The only nine signal types SIN accepts (DESIGN-DOWNLOAD-SIGNALS.md,
+ *  DESIGN-LISTEN-SIGNALS.md, DESIGN-LISTEN-TRACK-SIGNALS.md). */
 export const SIGNAL_TYPES = [
   "watchlist_add",
   "wishlist_add",
@@ -54,12 +59,13 @@ export const SIGNAL_TYPES = [
   "download_grab",
   "download_churn",
   "listen_album",
+  "listen_track",
 ] as const;
 
 export type SignalType = (typeof SIGNAL_TYPES)[number];
 
 /** Which MBID kind each signal is keyed by (documentation + validation aid). */
-export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group"> = {
+export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group" | "recording"> = {
   watchlist_add: "artist",
   wishlist_add: "release-group",
   import_keep: "release-group",
@@ -68,10 +74,13 @@ export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group"> = 
   download_grab: "release-group",
   download_churn: "release-group",
   listen_album: "release-group",
+  listen_track: "recording",
 };
 
 function signalTypeCap(type: SignalType): number {
-  return type === "listen_album" ? MAX_LISTEN_SIGNALS : MAX_SIGNALS_PER_TYPE;
+  if (type === "listen_album") return MAX_LISTEN_SIGNALS;
+  if (type === "listen_track") return MAX_LISTEN_TRACK_SIGNALS;
+  return MAX_SIGNALS_PER_TYPE;
 }
 
 /** ISO-8601 week of a UTC instant, e.g. "2026-W43" (weeks start Monday;
@@ -599,6 +608,13 @@ export const WHOAMI_PER_HOUR_PER_KEY = 60;
  *  (its token lasts 24h), so 10/hour only bites on abuse or a runaway
  *  client. Applied per key fingerprint AND per node id. */
 export const EXCHANGES_PER_HOUR = 10;
+/** Catalog publish tripwire: a healthy node republishes a shared
+ *  playlist when it changes, so 30/hour only bites on abuse or a
+ *  runaway client. */
+export const CATALOG_PUBLISH_PER_HOUR_PER_KEY = 30;
+/** Catalog search tripwire: browsing is interactive, so the cap is
+ *  looser than publish, but still only a tripwire. */
+export const CATALOG_SEARCH_PER_HOUR_PER_KEY = 120;
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -669,6 +685,29 @@ export class RequestRateLimiter {
    *  separately for the key bucket and the node bucket; both must fit. */
   allowExchange(bucket: string, now: Date): boolean {
     return this.allow("exchange", bucket, HOUR_MS, EXCHANGES_PER_HOUR, now);
+  }
+
+  /** One catalog publish/unpublish attempt (PUT or DELETE
+   *  /v1/catalog/playlists/:entryKey). */
+  allowCatalogPublish(bucket: string, now: Date): boolean {
+    return this.allow(
+      "catalog-publish",
+      bucket,
+      HOUR_MS,
+      CATALOG_PUBLISH_PER_HOUR_PER_KEY,
+      now,
+    );
+  }
+
+  /** One GET /v1/catalog/search attempt. */
+  allowCatalogSearch(bucket: string, now: Date): boolean {
+    return this.allow(
+      "catalog-search",
+      bucket,
+      HOUR_MS,
+      CATALOG_SEARCH_PER_HOUR_PER_KEY,
+      now,
+    );
   }
 }
 
@@ -759,9 +798,34 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** True when a string carries characters a Postgres text/jsonb
+ *  column cannot store: control characters (U+0000–U+001F and
+ *  U+007F — NUL above all, which Postgres rejects outright, making
+ *  an otherwise-validated publish die as an unhandled 500 at insert
+ *  time) or lone/unpaired surrogates (not encodable as UTF-8, so
+ *  they can never cross into the database either). Valid paired
+ *  surrogates (real astral characters) are fine. */
+export function hasUnsafeStringChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++; // consume the low half of a valid pair
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true; // unpaired low surrogate
+    }
+  }
+  return false;
+}
+
 function isNonEmptyString(value: unknown, maxChars: number): value is string {
   return (
-    typeof value === "string" && value.length > 0 && value.length <= maxChars
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxChars &&
+    !hasUnsafeStringChars(value)
   );
 }
 
@@ -988,6 +1052,411 @@ export function validatePlaylistsPublish(
 }
 
 /* ------------------------------------------------------------------ */
+/* Public playlist catalog (playlist sharing phase 3)                  */
+/*                                                                     */
+/* Any publisher (a portal-key node, or the operator's admin key) may  */
+/* publish ITS OWN public playlists into the catalog under its own     */
+/* publisher identity; entries are keyed by (publisher_key_id,         */
+/* entry_key), so one publisher can never touch another's entry. The   */
+/* shared env key is refused at the route: every holder shares one     */
+/* identity, so its entries could not be owner-bound. Unlike SIN's     */
+/* signal tables, a catalog entry is deliberate public data — the      */
+/* publisher chose to share the playlist, its name, and its server's   */
+/* display name — and the strict validator below is the whole defense: */
+/* nothing beyond the catalog track subset can be smuggled in.         */
+/* ------------------------------------------------------------------ */
+
+/** Catalog entries not refreshed within this many days are stale and
+ *  drop out of search results (they stay stored; a republish revives
+ *  them). */
+export const CATALOG_STALE_DAYS = 90;
+
+export const MAX_CATALOG_ENTRY_KEY_CHARS = 128;
+export const MAX_CATALOG_NAME_CHARS = 200;
+export const MAX_CATALOG_DESCRIPTION_CHARS = 2000;
+export const MAX_CATALOG_OWNER_NAME_CHARS = 120;
+export const MAX_CATALOG_SERVER_NAME_CHARS = 120;
+export const MAX_CATALOG_SHARE_URL_CHARS = 2048;
+/** Hard cap on tracks in one catalog entry. A shared playlist can be a
+ *  real library playlist, so this is far above the canonical cap. */
+export const MAX_CATALOG_TRACKS = 5000;
+/** Per-track text caps (title/artist/album), same shape as canonical. */
+export const MAX_CATALOG_TRACK_FIELD_CHARS = 512;
+export const MAX_CATALOG_TRACK_MBID_CHARS = 64;
+/** Per-publisher publish cap: a publisher (one publisher_key_id — a
+ *  portal key id, or "admin") may hold at most this many catalog
+ *  entries at once. Updates to an existing entry never count against
+ *  it; deleting an entry frees a slot. */
+export const CATALOG_PUBLISH_LIMIT = 10;
+/** Genre tags on a catalog entry: at most 3 short strings. */
+export const MAX_CATALOG_GENRES = 3;
+export const MAX_CATALOG_GENRE_CHARS = 40;
+/** Owner-written user tags on a catalog entry: at most 8, each at
+ *  most 24 chars AFTER ingest normalization (trim, lowercase, dedupe). */
+export const MAX_CATALOG_USER_TAGS = 8;
+export const MAX_CATALOG_USER_TAG_CHARS = 24;
+/** Raw user_tags array ceiling, enforced BEFORE the normalization
+ *  loop: the normalized caps alone would let a body carry an
+ *  unbounded array of duplicates (bounded only by the 12 MB body
+ *  cap) and pay the dedupe walk over all of it. No real entry
+ *  needs more raw tags than this to land its ≤8 normalized ones. */
+export const MAX_CATALOG_USER_TAGS_RAW = 64;
+/** One day in ms: no real track is longer, and the cap keeps a bogus
+ *  duration from poisoning displays. */
+export const MAX_CATALOG_TRACK_DURATION_MS = 86_400_000;
+
+/** Hard cap on a single PUT /v1/catalog/playlists/:entryKey body, in
+ *  bytes. Sized to the real worst-case valid entry: 5000 tracks, each
+ *  with title/artist/album at the 512-char cap plus a 64-char mbid and
+ *  JSON punctuation/escaping, lands around 10-11 MB; 12 MB leaves
+ *  headroom while rejecting abuse/bloat, like the report (1 MB) and
+ *  playlists (8 MB) caps. */
+export const MAX_CATALOG_BODY_BYTES = 12 * 1024 * 1024;
+
+/** The entry_key charset: a publisher-chosen slug (SoulSync sends a
+ *  sha256 hex key). No slashes, whitespace, or anything else that
+ *  could blur the path segment the key also travels in. */
+export const CATALOG_ENTRY_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export type CatalogMode = "mirror" | "stream";
+
+export interface CatalogTrack {
+  title: string;
+  artist: string;
+  album?: string;
+  duration_ms?: number;
+  mbid?: string;
+}
+
+export interface CatalogPublishInput {
+  entry_key: string;
+  name: string;
+  description: string;
+  owner_name: string;
+  server_name: string;
+  mode: CatalogMode;
+  /** Auto-computed genre tags (validated, trimmed, deduped). */
+  genres: string[];
+  /** Owner-written tags (normalized: trimmed, lowercased, deduped). */
+  user_tags: string[];
+  share_url: string;
+  tracks: CatalogTrack[];
+}
+
+export type CatalogValidationResult =
+  | { ok: true; value: CatalogPublishInput }
+  | { ok: false; errors: string[] };
+
+const CATALOG_FIELDS = [
+  "entry_key",
+  "name",
+  "description",
+  "owner_name",
+  "server_name",
+  "mode",
+  "genres",
+  "user_tags",
+  "share_url",
+  "tracks",
+];
+
+const CATALOG_TRACK_FIELDS = ["title", "artist", "album", "duration_ms", "mbid"];
+
+function isStringWithin(value: unknown, maxChars: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= maxChars &&
+    !hasUnsafeStringChars(value)
+  );
+}
+
+/** A share URL must be an absolute http(s) URL with no userinfo: a
+ *  `user:pass@host` URL would smuggle credentials into a public
+ *  catalog and into every client that renders the link. */
+function isShareUrl(value: unknown): value is string {
+  if (!isNonEmptyString(value, MAX_CATALOG_SHARE_URL_CHARS)) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  return true;
+}
+
+/** A non-empty string that is not whitespace-only: a name or title
+ *  made of spaces is empty for every display purpose. */
+function isNonBlankString(value: unknown, maxChars: number): value is string {
+  return isNonEmptyString(value, maxChars) && value.trim().length > 0;
+}
+
+function validateCatalogTrack(
+  raw: unknown,
+  path: string,
+  errors: string[],
+): CatalogTrack | null {
+  if (!isPlainObject(raw)) {
+    errors.push(`${path} must be an object`);
+    return null;
+  }
+  for (const key of Object.keys(raw)) {
+    if (!CATALOG_TRACK_FIELDS.includes(key)) {
+      errors.push(`${path} has unknown field: ${key}`);
+    }
+  }
+  let ok = true;
+  if (!isNonBlankString(raw.title, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.title must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (!isNonBlankString(raw.artist, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.artist must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (raw.album !== undefined && !isStringWithin(raw.album, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.album must be a string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (raw.duration_ms !== undefined) {
+    if (
+      typeof raw.duration_ms !== "number" ||
+      !Number.isInteger(raw.duration_ms) ||
+      raw.duration_ms < 0 ||
+      raw.duration_ms > MAX_CATALOG_TRACK_DURATION_MS
+    ) {
+      errors.push(
+        `${path}.duration_ms must be an integer between 0 and ${MAX_CATALOG_TRACK_DURATION_MS}`,
+      );
+      ok = false;
+    }
+  }
+  // mbid is an opaque publisher-supplied string (at most
+  // MAX_CATALOG_TRACK_MBID_CHARS chars), NOT a validated MusicBrainz
+  // ID: consumers must validate it themselves before treating it as
+  // an MBID (e.g. looking it up against MusicBrainz).
+  if (raw.mbid !== undefined && !isNonEmptyString(raw.mbid, MAX_CATALOG_TRACK_MBID_CHARS)) {
+    errors.push(
+      `${path}.mbid must be a non-empty string of at most ${MAX_CATALOG_TRACK_MBID_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (!ok) return null;
+  const track: CatalogTrack = {
+    title: raw.title as string,
+    artist: raw.artist as string,
+  };
+  if (raw.album !== undefined) track.album = raw.album as string;
+  if (raw.duration_ms !== undefined) track.duration_ms = raw.duration_ms as number;
+  if (raw.mbid !== undefined) track.mbid = raw.mbid as string;
+  return track;
+}
+
+/**
+ * Validate an untrusted PUT /v1/catalog/playlists/:entryKey payload.
+ *
+ * Same strict style as validatePlaylistsPublish: unknown fields are
+ * rejected at every level. `track_count` is NOT accepted here at all —
+ * the server derives it from tracks.length, so a client can never
+ * publish a count that disagrees with the tracks it sent.
+ */
+export function validateCatalogPublish(input: unknown): CatalogValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) {
+    return { ok: false, errors: ["payload must be a JSON object"] };
+  }
+  for (const key of Object.keys(input)) {
+    if (!CATALOG_FIELDS.includes(key)) {
+      errors.push(`unknown field: ${key}`);
+    }
+  }
+  if (
+    !isNonBlankString(input.entry_key, MAX_CATALOG_ENTRY_KEY_CHARS) ||
+    !CATALOG_ENTRY_KEY_PATTERN.test(input.entry_key as string)
+  ) {
+    errors.push(
+      `entry_key must match ${CATALOG_ENTRY_KEY_PATTERN} (letters, digits, dot, underscore, hyphen; at most ${MAX_CATALOG_ENTRY_KEY_CHARS} chars)`,
+    );
+  }
+  if (!isNonBlankString(input.name, MAX_CATALOG_NAME_CHARS)) {
+    errors.push(
+      `name must be a non-empty string of at most ${MAX_CATALOG_NAME_CHARS} chars`,
+    );
+  }
+  if (input.description !== undefined && !isStringWithin(input.description, MAX_CATALOG_DESCRIPTION_CHARS)) {
+    errors.push(
+      `description must be a string of at most ${MAX_CATALOG_DESCRIPTION_CHARS} chars`,
+    );
+  }
+  if (!isNonBlankString(input.owner_name, MAX_CATALOG_OWNER_NAME_CHARS)) {
+    errors.push(
+      `owner_name must be a non-empty string of at most ${MAX_CATALOG_OWNER_NAME_CHARS} chars`,
+    );
+  }
+  if (input.server_name !== undefined && !isStringWithin(input.server_name, MAX_CATALOG_SERVER_NAME_CHARS)) {
+    errors.push(
+      `server_name must be a string of at most ${MAX_CATALOG_SERVER_NAME_CHARS} chars`,
+    );
+  }
+  if (input.mode !== "mirror" && input.mode !== "stream") {
+    errors.push("mode must be one of: mirror, stream");
+  }
+  // Genres: optional; at most MAX_CATALOG_GENRES strings AFTER
+  // dedupe, each non-blank after trimming and at most
+  // MAX_CATALOG_GENRE_CHARS chars. Stored trimmed, deduped
+  // preserving order (first occurrence's case kept; the dedupe key
+  // is the lowercased value, so "Rock"/"rock"/"ROCK" are one
+  // genre). The count cap applies to the deduped list, matching
+  // user_tags below. Items carrying characters Postgres cannot
+  // store (hasUnsafeStringChars) are rejected here, never at
+  // insert time.
+  let genres: string[] = [];
+  if (input.genres !== undefined) {
+    if (!Array.isArray(input.genres)) {
+      errors.push("genres must be an array");
+    } else {
+      const seen = new Set<string>();
+      for (const [j, rawGenre] of input.genres.entries()) {
+        if (typeof rawGenre !== "string" || rawGenre.trim().length === 0 || rawGenre.trim().length > MAX_CATALOG_GENRE_CHARS || hasUnsafeStringChars(rawGenre.trim())) {
+          errors.push(
+            `genres[${j}] must be a non-blank string of at most ${MAX_CATALOG_GENRE_CHARS} chars`,
+          );
+          continue;
+        }
+        const genre = rawGenre.trim();
+        const key = genre.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          genres.push(genre);
+        }
+      }
+      if (genres.length > MAX_CATALOG_GENRES) {
+        errors.push(`genres exceeds max of ${MAX_CATALOG_GENRES} per catalog entry`);
+      }
+    }
+  }
+  // User tags: optional; normalized on ingest FIRST (trim, lowercase,
+  // drop blanks, dedupe preserving order), and the caps are enforced
+  // on the normalized list: at most MAX_CATALOG_USER_TAGS tags, each
+  // at most MAX_CATALOG_USER_TAG_CHARS chars.
+  let userTags: string[] = [];
+  if (input.user_tags !== undefined) {
+    if (!Array.isArray(input.user_tags)) {
+      errors.push("user_tags must be an array");
+    } else if (input.user_tags.length > MAX_CATALOG_USER_TAGS_RAW) {
+      errors.push(
+        `user_tags exceeds max raw length of ${MAX_CATALOG_USER_TAGS_RAW} per catalog entry`,
+      );
+    } else {
+      const seen = new Set<string>();
+      let badItem = false;
+      for (const [j, rawTag] of input.user_tags.entries()) {
+        if (typeof rawTag !== "string") {
+          errors.push(`user_tags[${j}] must be a string`);
+          badItem = true;
+          continue;
+        }
+        const tag = rawTag.trim().toLowerCase();
+        if (hasUnsafeStringChars(tag)) {
+          // Characters Postgres cannot store (control characters,
+          // lone surrogates) are a hard error, not a silent drop:
+          // silently dropping would publish a different tag set
+          // than the owner sent, and passing them through would
+          // 500 at insert time.
+          errors.push(
+            `user_tags[${j}] must not contain control characters or lone surrogates`,
+          );
+          badItem = true;
+          continue;
+        }
+        if (tag.length === 0 || seen.has(tag)) continue;
+        seen.add(tag);
+        userTags.push(tag);
+      }
+      if (!badItem) {
+        if (userTags.length > MAX_CATALOG_USER_TAGS) {
+          errors.push(`user_tags exceeds max of ${MAX_CATALOG_USER_TAGS} per catalog entry`);
+        }
+        userTags.forEach((tag, j) => {
+          if (tag.length > MAX_CATALOG_USER_TAG_CHARS) {
+            errors.push(
+              `user_tags[${j}] must be at most ${MAX_CATALOG_USER_TAG_CHARS} chars`,
+            );
+          }
+        });
+      }
+    }
+  }
+  if (!isShareUrl(input.share_url)) {
+    errors.push(
+      `share_url must be an http(s) URL of at most ${MAX_CATALOG_SHARE_URL_CHARS} chars, without userinfo`,
+    );
+  }
+  let tracks: CatalogTrack[] | null = null;
+  if (!Array.isArray(input.tracks)) {
+    errors.push("tracks must be an array");
+  } else if (input.tracks.length > MAX_CATALOG_TRACKS) {
+    errors.push(`tracks exceeds max of ${MAX_CATALOG_TRACKS} per catalog entry`);
+  } else {
+    tracks = [];
+    input.tracks.forEach((rawTrack, j) => {
+      const track = validateCatalogTrack(rawTrack, `tracks[${j}]`, errors);
+      if (track) tracks!.push(track);
+    });
+  }
+
+  if (errors.length > 0 || tracks === null) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      entry_key: input.entry_key as string,
+      name: input.name as string,
+      description: (input.description as string | undefined) ?? "",
+      owner_name: input.owner_name as string,
+      server_name: (input.server_name as string | undefined) ?? "",
+      mode: input.mode as CatalogMode,
+      genres,
+      user_tags: userTags,
+      share_url: input.share_url as string,
+      tracks,
+    },
+  };
+}
+
+/** The lowercase text a catalog search matches against beyond the
+ *  entry's own name/owner columns: playlist name, owner, server, the
+ *  genre tags, the user tags, and every track's title, artist, and
+ *  album. Built server-side from the validated entry only. */
+export function catalogSearchText(value: {
+  name: string;
+  owner_name: string;
+  server_name: string;
+  genres?: string[];
+  user_tags?: string[];
+  tracks: CatalogTrack[];
+}): string {
+  const parts: string[] = [
+    value.name,
+    value.owner_name,
+    value.server_name,
+    ...(value.genres ?? []),
+    ...(value.user_tags ?? []),
+  ];
+  for (const track of value.tracks) {
+    parts.push(track.title, track.artist);
+    if (track.album !== undefined) parts.push(track.album);
+  }
+  return parts.join("\n").toLowerCase();
+}
+
+/* ------------------------------------------------------------------ */
 /* MetaSync-only access: node signatures + pool access tokens (§3A)    */
 /*                                                                     */
 /* The exchange (§3A.4) trades a raw portal key — presented once,      */
@@ -1020,6 +1489,8 @@ export const USER_TOKEN_SCOPES = [
   "playlists:read",
   "whoami:read",
   "meta:read",
+  "catalog:read",
+  "catalog:publish",
 ] as const;
 
 /** Scopes the official MetaSync receives when it exchanges its admin
@@ -1865,15 +2336,29 @@ export function interleaveByRank<T extends { id: string }>(perItem: T[][], limit
 }
 
 /* ------------------------------------------------------------------ */
-/* Top Tracks · from ListenBrainz                                      */
+/* Top Tracks                                                          */
+/*                                                                     */
+/* The network's own song chart (listen_track,                       */
+/* DESIGN-LISTEN-TRACK-SIGNALS.md §7) with ListenBrainz's public       */
+/* weekly chart filling the slots the network leaves empty — the       */
+/* same arrangement as the flagship album charts, and the same         */
+/* sourced-name convention says which is which.                        */
 /* ------------------------------------------------------------------ */
 
 export const TOP_TRACKS_KEY = "top-tracks";
+/** The chart's base name, when every track in it is the network's. */
+export const TOP_TRACKS_BASE_NAME = "Top Tracks in SoulSync";
+/** The all-public name — what the chart was called before listen_track
+ *  existed, and still is whenever the network placed nothing. */
 export const TOP_TRACKS_NAME = "Top Tracks · from ListenBrainz";
 /** One artist's fan base can fill a raw weekly song chart (half of
  *  ListenBrainz's top 100 was one band the week this was built), so the
  *  chart takes at most this many songs per artist. */
 export const TOP_TRACKS_PER_ARTIST = 2;
+/** How many of the week's k-filtered listen_track counts the chart
+ *  considers, best first, before the per-artist cap and the public
+ *  fill shape the final CHART_MAX_TRACKS. */
+export const TOP_TRACKS_NETWORK_LIMIT = 50;
 
 export interface PublicRecordingRow {
   recording_mbid?: string | null;
@@ -1884,11 +2369,39 @@ export interface PublicRecordingRow {
   caa_release_mbid?: string | null;
 }
 
+/** One public row as a playlist track plus the keys the per-artist cap
+ *  counts it under: the first artist MBID when the row carries one AND
+ *  the artist name, always. An item spends against every key it has,
+ *  so the same artist cannot take two slots under their MBID and two
+ *  more under their name when different rows key them differently.
+ *  Null for a row that cannot be a track at all. */
+function publicRecordingTrack(
+  row: PublicRecordingRow,
+): { track: PlaylistTrack; artistKeys: string[] } | null {
+  const id = row.recording_mbid?.toLowerCase();
+  const name = row.track_name?.trim();
+  const artist = row.artist_name?.trim();
+  if (!id || !isUuidShape(id) || !name || !artist) return null;
+  const cover = row.caa_release_mbid && isUuidShape(row.caa_release_mbid)
+    ? `https://coverartarchive.org/release/${row.caa_release_mbid}/front-250`
+    : undefined;
+  const track: PlaylistTrack = { id, name: name.slice(0, MAX_TRACK_FIELD_CHARS), artists: [{ name: artist.slice(0, MAX_TRACK_FIELD_CHARS) }] };
+  if (row.release_name?.trim()) {
+    track.album = { name: row.release_name.trim().slice(0, MAX_TRACK_FIELD_CHARS), ...(cover ? { images: [{ url: cover }] } : {}) };
+  }
+  if (cover) track.image_url = cover;
+  const artistKeys = new Set<string>();
+  const mbidKey = row.artist_mbids?.[0]?.toLowerCase();
+  if (mbidKey) artistKeys.add(mbidKey);
+  artistKeys.add(artist.toLowerCase());
+  return { track, artistKeys: [...artistKeys] };
+}
+
 /**
  * ListenBrainz's public weekly song chart as a playlist: ranked rows in,
  * the top CHART_MAX_TRACKS songs out, at most TOP_TRACKS_PER_ARTIST per
  * artist, rows without a recording MBID or a name skipped. Public
- * catalogue data only; SIN collects no track-level signal from anyone.
+ * catalogue data only.
  */
 export function topTracksFromRecordings(
   rows: PublicRecordingRow[],
@@ -1900,26 +2413,100 @@ export function topTracksFromRecordings(
   const perArtistCount = new Map<string, number>();
   for (const row of rows) {
     if (out.length >= limit) break;
-    const id = row.recording_mbid?.toLowerCase();
-    const name = row.track_name?.trim();
-    const artist = row.artist_name?.trim();
-    if (!id || !isUuidShape(id) || !name || !artist || seen.has(id)) continue;
-    const artistKey = (row.artist_mbids?.[0] ?? artist).toLowerCase();
-    const count = perArtistCount.get(artistKey) ?? 0;
-    if (count >= perArtist) continue;
-    perArtistCount.set(artistKey, count + 1);
-    seen.add(id);
-    const cover = row.caa_release_mbid && isUuidShape(row.caa_release_mbid)
-      ? `https://coverartarchive.org/release/${row.caa_release_mbid}/front-250`
-      : undefined;
-    const track: PlaylistTrack = { id, name: name.slice(0, MAX_TRACK_FIELD_CHARS), artists: [{ name: artist.slice(0, MAX_TRACK_FIELD_CHARS) }] };
-    if (row.release_name?.trim()) {
-      track.album = { name: row.release_name.trim().slice(0, MAX_TRACK_FIELD_CHARS), ...(cover ? { images: [{ url: cover }] } : {}) };
-    }
-    if (cover) track.image_url = cover;
-    out.push(track);
+    const item = publicRecordingTrack(row);
+    if (!item || seen.has(item.track.id)) continue;
+    if (item.artistKeys.some((k) => (perArtistCount.get(k) ?? 0) >= perArtist)) continue;
+    for (const k of item.artistKeys) perArtistCount.set(k, (perArtistCount.get(k) ?? 0) + 1);
+    seen.add(item.track.id);
+    out.push(item.track);
   }
   return out;
+}
+
+/** One network item for the Top Tracks merge: a recording that cleared
+ *  k this week, already resolved to a playlist track by the composer,
+ *  with the keys the per-artist cap counts it under (the recording's
+ *  first artist MBID when it has one, and its artist name, always —
+ *  the same dual keying as publicRecordingTrack). */
+export interface NetworkRecordingTrack {
+  track: PlaylistTrack;
+  artistKeys: string[];
+}
+
+export interface MergedTopTracks {
+  tracks: PlaylistTrack[];
+  /** How many of the published tracks are the network's own. */
+  networkCount: number;
+  /** How many came from ListenBrainz's public chart. */
+  publicCount: number;
+}
+
+/**
+ * The week's Top Tracks: the network's resolved listen_track items
+ * first, in network rank order, then ListenBrainz's public rows in
+ * the slots left, skipping recordings the network already placed.
+ * The per-artist cap applies across the whole merged chart, so a
+ * network placement spends part of its artist's allowance. Pure:
+ * resolution (and the pending discipline for unresolved network
+ * items) is the composer's job, in index.ts.
+ */
+export function mergeTopTracks(
+  network: NetworkRecordingTrack[],
+  publicRows: PublicRecordingRow[],
+  limit: number = CHART_MAX_TRACKS,
+  perArtist: number = TOP_TRACKS_PER_ARTIST,
+): MergedTopTracks {
+  const tracks: PlaylistTrack[] = [];
+  const seen = new Set<string>();
+  const perArtistCount = new Map<string, number>();
+  // Admit an item only if every artist key it carries is under the
+  // cap, then spend against all of them (see publicRecordingTrack).
+  const admit = (keys: string[]): boolean => {
+    if (keys.some((k) => (perArtistCount.get(k) ?? 0) >= perArtist)) return false;
+    for (const k of keys) perArtistCount.set(k, (perArtistCount.get(k) ?? 0) + 1);
+    return true;
+  };
+  let networkCount = 0;
+  for (const item of network) {
+    if (tracks.length >= limit) break;
+    const id = item.track.id.toLowerCase();
+    if (seen.has(id)) continue;
+    if (!admit(item.artistKeys)) continue;
+    seen.add(id);
+    tracks.push(item.track);
+    networkCount += 1;
+  }
+  let publicCount = 0;
+  for (const row of publicRows) {
+    if (tracks.length >= limit) break;
+    const item = publicRecordingTrack(row);
+    if (!item || seen.has(item.track.id)) continue;
+    if (!admit(item.artistKeys)) continue;
+    seen.add(item.track.id);
+    tracks.push(item.track);
+    publicCount += 1;
+  }
+  return { tracks, networkCount, publicCount };
+}
+
+/**
+ * The week's network Top Tracks candidates: listen_track counts for
+ * `week` (aggregates are already k-filtered, so everything here is
+ * publishable), best first, ties broken by MBID so the order is
+ * stable. At most TOP_TRACKS_NETWORK_LIMIT of them.
+ */
+export function networkTopTrackItems(
+  aggregates: AggregateRow[],
+  week: string,
+  limit: number = TOP_TRACKS_NETWORK_LIMIT,
+): { mbid: string; nodeCount: number }[] {
+  // Not topItems: these are recordings, and stamping them with an
+  // album/artist ChartItem kind just to borrow the sort would hand
+  // the next reader a kind field that lies.
+  return [...sumsFor(aggregates, week, ["listen_track"]).entries()]
+    .map(([mbid, score]) => ({ mbid, nodeCount: score }))
+    .sort((a, b) => b.nodeCount - a.nodeCount || a.mbid.localeCompare(b.mbid))
+    .slice(0, limit);
 }
 
 /** Private running counts are kept this long: once a week can no longer

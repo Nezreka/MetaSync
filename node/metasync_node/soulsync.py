@@ -131,6 +131,18 @@ class SoulSyncClient:
         env = self.get("/library/listening-activity", {"since": since, "until": until})
         return (env["data"] or {}).get("albums") or []
 
+    def listening_track_activity(self, since: str, until: str) -> list[dict[str, Any]]:
+        """Per-track listening aggregates for the opt-in listen_track signal.
+
+        One row per track played in [since, until), keyed by MusicBrainz
+        RECORDING id: {musicbrainz_recording_id, plays, distinct_days}.
+        Same shared-pile rule as listening_activity. Only called when the
+        user turned track listening on; older builds 404 and the caller
+        sends no track signals that run.
+        """
+        env = self.get("/library/listening-track-activity", {"since": since, "until": until})
+        return (env["data"] or {}).get("tracks") or []
+
     def export_page(self, entity: str, cursor: str = "", since: str = "",
                     limit: int = 1000) -> dict[str, Any]:
         """One page of the MetaSync metadata export (SoulSync PR #1883).

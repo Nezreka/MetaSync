@@ -30,7 +30,7 @@ import {
   uuid,
   varchar,
 } from "drizzle-orm/pg-core";
-import type { PlaylistTrack } from "./logic.ts";
+import type { CatalogTrack, PlaylistTrack } from "./logic.ts";
 import type { MbBundle } from "./mb.ts";
 
 export const rawReports = pgTable(
@@ -265,6 +265,61 @@ export const canonicalPlaylists = pgTable(
       .defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.week, t.key] })],
+);
+
+/**
+ * catalog_playlists: the public playlist catalog (playlist sharing
+ * phase 3, migration 0014). One row per (publisher_key_id, entry_key):
+ * a publisher — a portal key, or the operator's admin key — owns its
+ * entries outright and can never touch another publisher's, because
+ * every write carries the publisher predicate and the unique index
+ * backs it. Unlike SIN's signal tables this is deliberate PUBLIC data
+ * (the publisher chose to share the playlist); the publisher's user
+ * identity is still never stored — publisher_key_id is a portal KEY
+ * id, and publisher_node_id a stored/display field only (the node
+ * id at publish time; NOT part of any write predicate — publisher
+ * identity is the key id alone), of which search results expose
+ * just a 12-char fingerprint. `search_text` is built
+ * server-side (logic.catalogSearchText) from the validated entry.
+ * `track_count` is likewise derived server-side from tracks.length.
+ */
+export const catalogPlaylists = pgTable(
+  "catalog_playlists",
+  {
+    id: text("id").primaryKey(),
+    /** Portal key id of the publisher, or "admin" for the env admin key. */
+    publisherKeyId: text("publisher_key_id").notNull(),
+    /** Display only: the publisher's node id at publish time (portal
+     *  token's bound node, admin token's node claim, or "admin" for
+     *  the legacy admin key). Never a write predicate. */
+    publisherNodeId: text("publisher_node_id").notNull(),
+    entryKey: text("entry_key").notNull(),
+    name: text("name").notNull(),
+    description: text("description").notNull().default(""),
+    ownerName: text("owner_name").notNull(),
+    serverName: text("server_name").notNull().default(""),
+    /** 'mirror' | 'stream' — how a follower consumes the share link. */
+    mode: text("mode").notNull(),
+    /** Auto-computed genre tags for the playlist (at most 3, validated
+     *  in logic.validateCatalogPublish). Distinct from userTags. */
+    genres: jsonb("genres").$type<string[]>().notNull().default([]),
+    /** Owner-written free tags (at most 8, normalized lowercase on
+     *  ingest). Distinct from genres. */
+    userTags: jsonb("user_tags").$type<string[]>().notNull().default([]),
+    trackCount: integer("track_count").notNull(),
+    tracks: jsonb("tracks").$type<CatalogTrack[]>().notNull(),
+    searchText: text("search_text").notNull(),
+    shareUrl: text("share_url").notNull(),
+    publishedAt: timestamp("published_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("catalog_playlists_publisher_entry_uq").on(
+      t.publisherKeyId,
+      t.entryKey,
+    ),
+    index("catalog_playlists_updated_at_idx").on(t.updatedAt),
+  ],
 );
 
 /**
