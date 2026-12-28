@@ -366,6 +366,8 @@ def create_app(service: NodeService) -> Flask:
             request.args.get("q", ""),
             20 if limit is None else limit,
             0 if offset is None else offset,
+            request.args.get("genre", ""),
+            request.args.get("tag", ""),
         )
         return payload, status
 

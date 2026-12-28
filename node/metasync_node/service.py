@@ -77,6 +77,32 @@ def check_pool_url(url: str, *, allow_insecure: bool = False) -> None:
         )
 
 
+def _clean_catalog_string_list(value: Any, max_items: int, max_chars: int,
+                               *, lowercase: bool = False) -> list[str] | None:
+    """Normalize a genres/user_tags-style field from a pool result.
+
+    Returns the cleaned list (trimmed, blanks dropped, deduped
+    preserving order, optionally lowercased) when the value is a list
+    of strings whose cleaned form fits the caps; None when the field
+    is malformed (not a list, a non-string item, or over a cap after
+    cleaning) and must be dropped."""
+    if not isinstance(value, list):
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip().lower() if lowercase else raw.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    if len(out) > max_items or any(len(v) > max_chars for v in out):
+        return None
+    return out
+
+
 def _is_valid_catalog_search_item(item: Any) -> bool:
     """Shape-check one merged catalog search result from a pool.
 
@@ -85,7 +111,13 @@ def _is_valid_catalog_search_item(item: Any) -> bool:
     name/owner_name, mode mirror|stream, an integer track_count
     (bool is not an int here), tracks a list, and a share_url that
     is an http(s) URL without userinfo (a user:pass@host URL would
-    smuggle credentials into a public listing)."""
+    smuggle credentials into a public listing).
+
+    The genres/user_tags fields are softer: a malformed one loses
+    the FIELD, never the whole entry. A clean list (genres: at most
+    3 strings of at most 40 chars; user_tags: at most 8 of at most
+    24, after trim/lowercase normalization) is kept in normalized
+    form; anything else is deleted from the item in place."""
     if not isinstance(item, dict):
         return False
     if not isinstance(item.get("name"), str) or not isinstance(item.get("owner_name"), str):
@@ -103,7 +135,7 @@ def _is_valid_catalog_search_item(item: Any) -> bool:
     try:
         parsed = urlparse(share_url)
         # Attribute access can also raise on malformed URLs.
-        return (
+        url_ok = (
             parsed.scheme in ("http", "https")
             and bool(parsed.hostname)
             and parsed.username is None
@@ -111,6 +143,22 @@ def _is_valid_catalog_search_item(item: Any) -> bool:
         )
     except ValueError:
         return False
+    if not url_ok:
+        return False
+    # Soft fields: keep a clean list in normalized form, drop a
+    # malformed field entirely (see the docstring).
+    for field, max_items, max_chars, lowercase in (
+        ("genres", 3, 40, False),
+        ("user_tags", 8, 24, True),
+    ):
+        if field in item:
+            cleaned = _clean_catalog_string_list(
+                item[field], max_items, max_chars, lowercase=lowercase)
+            if cleaned is None:
+                del item[field]
+            else:
+                item[field] = cleaned
+    return True
 
 
 class PairingError(Exception):
@@ -1107,7 +1155,15 @@ class NodeService:
             except Exception as err:
                 outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
                 if first_error is None:
-                    first_error = str(err)
+                    # A pool's machine-readable error code (e.g.
+                    # SIN's "publish_cap_reached") is the response
+                    # error verbatim — SoulSync turns codes into user
+                    # words on its side. Anything else keeps the
+                    # human message.
+                    first_error = (
+                        err.code if isinstance(err, PoolError) and err.code
+                        else str(err)
+                    )
         if accepted:
             return {"ok": True, "pools": outcomes}, 200
         return {"ok": False, "error": first_error or "publish_failed", "pools": outcomes}, 502
@@ -1143,7 +1199,8 @@ class NodeService:
             return {"ok": True, "pools": outcomes}, 200
         return {"ok": False, "error": first_error or "unpublish_failed", "pools": outcomes}, 502
 
-    def local_catalog_search(self, q: str, limit: int, offset: int) -> tuple[dict[str, Any], int]:
+    def local_catalog_search(self, q: str, limit: int, offset: int,
+                             genre: str = "", tag: str = "") -> tuple[dict[str, Any], int]:
         """GET /local/catalog/search: query every enabled pool, merge
         the results (each pool's own freshest-first order preserved),
         validate each item (pools are remote; see
@@ -1163,7 +1220,7 @@ class NodeService:
         for pool in pools:
             client = self.pool_client(pool)
             try:
-                body = client.search_catalog(q, limit, offset)
+                body = client.search_catalog(q, limit, offset, genre, tag)
             except Exception as err:
                 errors[str(pool["id"])] = str(err)
                 if first_error is None:

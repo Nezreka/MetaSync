@@ -50,9 +50,14 @@ ADMIN_OPERATIONS = ("post_aggregate", "publish_playlists")
 
 
 class PoolError(Exception):
-    def __init__(self, message: str, status: int = 0):
+    def __init__(self, message: str, status: int = 0, code: str | None = None):
         super().__init__(message)
         self.status = status
+        # The pool's own machine-readable error code (the SIN body's
+        # "error" field, e.g. "publish_cap_reached"), when the pool
+        # sent one. Callers that must surface a specific code verbatim
+        # read this instead of parsing the human message.
+        self.code = code
 
 
 class PoolNotAvailable(PoolError):
@@ -542,9 +547,15 @@ class PoolClient:
         status, body = self._request(
             "PUT", f"/v1/catalog/playlists/{quote(entry_key, safe='')}", entry)
         if status >= 400:
+            # Preserve the pool's error code (e.g. SIN's
+            # "publish_cap_reached") on the exception: the local
+            # publish response must carry that exact code, not a
+            # generic pool-error string.
+            code = body.get("error") if isinstance(body, dict) else None
             raise PoolError(
                 f"pool {self.name} catalog publish failed: HTTP {status} {str(body)[:200]}",
-                status=status)
+                status=status,
+                code=code if isinstance(code, str) else None)
         return body if isinstance(body, dict) else {}
 
     def unpublish_catalog_entry(self, entry_key: str) -> dict[str, Any]:
@@ -564,10 +575,19 @@ class PoolClient:
                 status=status)
         return body if isinstance(body, dict) else {}
 
-    def search_catalog(self, q: str = "", limit: int = 20, offset: int = 0) -> dict[str, Any]:
-        """Search the pool's public playlist catalog (freshest first)."""
+    def search_catalog(self, q: str = "", limit: int = 20, offset: int = 0,
+                       genre: str = "", tag: str = "") -> dict[str, Any]:
+        """Search the pool's public playlist catalog (freshest first).
+
+        `genre` filters by an exact genre tag and `tag` by an exact
+        user tag on the pool side; each is forwarded only when set."""
         self._require("search_catalog")
-        query = urlencode({"q": q, "limit": limit, "offset": offset})
+        params: dict[str, Any] = {"q": q, "limit": limit, "offset": offset}
+        if genre:
+            params["genre"] = genre
+        if tag:
+            params["tag"] = tag
+        query = urlencode(params)
         status, body = self._request("GET", f"/v1/catalog/search?{query}")
         if status == 404:
             raise PoolNotAvailable(
