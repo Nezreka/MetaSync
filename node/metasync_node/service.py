@@ -77,6 +77,42 @@ def check_pool_url(url: str, *, allow_insecure: bool = False) -> None:
         )
 
 
+def _is_valid_catalog_search_item(item: Any) -> bool:
+    """Shape-check one merged catalog search result from a pool.
+
+    Pools are remote servers; their results are rendered by SoulSync,
+    so an item is kept only if it is an object with string
+    name/owner_name, mode mirror|stream, an integer track_count
+    (bool is not an int here), tracks a list, and a share_url that
+    is an http(s) URL without userinfo (a user:pass@host URL would
+    smuggle credentials into a public listing)."""
+    if not isinstance(item, dict):
+        return False
+    if not isinstance(item.get("name"), str) or not isinstance(item.get("owner_name"), str):
+        return False
+    if item.get("mode") not in ("mirror", "stream"):
+        return False
+    track_count = item.get("track_count")
+    if not isinstance(track_count, int) or isinstance(track_count, bool):
+        return False
+    if not isinstance(item.get("tracks"), list):
+        return False
+    share_url = item.get("share_url")
+    if not isinstance(share_url, str):
+        return False
+    try:
+        parsed = urlparse(share_url)
+        # Attribute access can also raise on malformed URLs.
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
 class PairingError(Exception):
     """A pairing request cannot proceed; details are intentionally generic."""
 
@@ -1079,7 +1115,12 @@ class NodeService:
     def local_catalog_unpublish(self, entry_key: str) -> tuple[dict[str, Any], int]:
         """POST /local/catalog/unpublish: remove our entry from every
         enabled pool. A pool answering 404 counts as success — the
-        entry is already gone there, which is the desired end state."""
+        entry is already gone there, which is the desired end state.
+        Unlike publish (where one accepting pool is a real success),
+        unpublish succeeds only when EVERY pool is success-or-404:
+        reporting ok while a pool still serves the entry because it
+        hard-failed would tell SoulSync the playlist is gone when it
+        is still public somewhere."""
         pools = self.pools()
         if not pools:
             return {"ok": False, "error": "no_pool_configured"}, 400
@@ -1087,34 +1128,35 @@ class NodeService:
             return {"ok": False, "error": "entry_key_required"}, 400
         outcomes: list[dict[str, Any]] = []
         first_error: str | None = None
-        accepted = False
         for pool in pools:
             client = self.pool_client(pool)
             try:
                 client.unpublish_catalog_entry(entry_key)
                 outcomes.append({"pool": pool["id"], "ok": True, "error": None})
-                accepted = True
             except PoolNotAvailable:
                 outcomes.append({"pool": pool["id"], "ok": True, "error": None})
-                accepted = True
             except Exception as err:
                 outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
                 if first_error is None:
                     first_error = str(err)
-        if accepted:
+        if first_error is None:
             return {"ok": True, "pools": outcomes}, 200
         return {"ok": False, "error": first_error or "unpublish_failed", "pools": outcomes}, 502
 
     def local_catalog_search(self, q: str, limit: int, offset: int) -> tuple[dict[str, Any], int]:
         """GET /local/catalog/search: query every enabled pool, merge
         the results (each pool's own freshest-first order preserved),
-        and dedupe by share_url — the same public playlist can be
-        published to more than one pool, and it is one result."""
+        validate each item (pools are remote; see
+        _is_valid_catalog_search_item — invalid items are dropped),
+        and dedupe by (share_url, publisher_fingerprint): the same
+        public playlist published by the same publisher to more than
+        one pool is one result, but two different publishers sharing
+        one share_url are two results."""
         pools = self.pools()
         if not pools:
             return {"ok": False, "error": "no_pool_configured"}, 400
         results: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
         errors: dict[str, str] = {}
         first_error: str | None = None
         answered = False
@@ -1129,11 +1171,15 @@ class NodeService:
                 continue
             answered = True
             for item in body.get("results") or []:
-                share_url = str(item.get("share_url") or "")
-                if share_url:
-                    if share_url in seen_urls:
-                        continue
-                    seen_urls.add(share_url)
+                if not _is_valid_catalog_search_item(item):
+                    continue
+                dedupe_key = (
+                    str(item.get("share_url") or ""),
+                    str(item.get("publisher_fingerprint") or ""),
+                )
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
                 results.append(item)
         if not answered:
             return {"ok": False, "error": first_error or "search_failed", "results": []}, 502

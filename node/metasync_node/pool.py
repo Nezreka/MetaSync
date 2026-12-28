@@ -568,7 +568,7 @@ class PoolClient:
         """Search the pool's public playlist catalog (freshest first)."""
         self._require("search_catalog")
         query = urlencode({"q": q, "limit": limit, "offset": offset})
-        status, body = self._request("GET", f"/v1/catalog/search?{query}", auth=False)
+        status, body = self._request("GET", f"/v1/catalog/search?{query}")
         if status == 404:
             raise PoolNotAvailable(
                 f"pool {self.name} has no playlist catalog yet (GET /v1/catalog/search missing)",

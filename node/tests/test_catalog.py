@@ -41,12 +41,17 @@ ENTRY = {
 }
 
 
-def catalog_result(entry_key: str, share_url: str, name: str = "List") -> dict:
+def catalog_result(entry_key: str, share_url: str, name: str = "List",
+                   fingerprint: str = "fp-default") -> dict:
     return {
         "id": f"id-{entry_key}",
         "entry_key": entry_key,
         "name": name,
+        "owner_name": "Alice",
+        "mode": "mirror",
+        "track_count": 0,
         "share_url": share_url,
+        "publisher_fingerprint": fingerprint,
         "tracks": [],
     }
 
@@ -154,6 +159,42 @@ class TestLocalCatalogRoutes(CatalogCase):
         self.assertTrue(res.get_json()["ok"])
 
 
+class TestLocalCatalogUnpublishPartialFailure(CatalogCase):
+    pool_ids = ("sin", "other")
+
+    def test_unpublish_partial_failure_is_a_failure(self):
+        # One pool removes the entry, the other hard-fails: the entry
+        # is still public somewhere, so unpublish must NOT report ok.
+        self.clients["other"].unpublish_error = PoolError(
+            "pool OTHER exploded", status=500)
+        res = self.client.post("/local/catalog/unpublish",
+                               json={"entry_key": "road-trip"}, headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        body = res.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("exploded", body["error"])
+        outcomes = {o["pool"]: o["ok"] for o in body["pools"]}
+        self.assertEqual(outcomes, {"sin": True, "other": False})
+        self.assertEqual(self.clients["sin"].unpublished, ["road-trip"])
+
+    def test_unpublish_all_pools_ok_or_404_is_success(self):
+        self.clients["other"].unpublish_error = PoolNotAvailable(
+            "pool OTHER has no catalog entry 'road-trip'", status=404)
+        res = self.client.post("/local/catalog/unpublish",
+                               json={"entry_key": "road-trip"}, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.get_json()["ok"])
+
+    def test_publish_partial_failure_still_succeeds(self):
+        # Publish keeps its at-least-one-success semantics (contrast
+        # with unpublish above).
+        self.clients["other"].publish_error = PoolError(
+            "pool OTHER exploded", status=500)
+        res = self.client.post("/local/catalog/publish", json=ENTRY, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.get_json()["ok"])
+
+
 class TestLocalCatalogSearchMerge(CatalogCase):
     pool_ids = ("sin", "other")
 
@@ -175,6 +216,42 @@ class TestLocalCatalogSearchMerge(CatalogCase):
         self.assertEqual(results[0]["name"], "First")
         self.assertEqual(self.clients["sin"].searches, [("road", 20, 0)])
         self.assertEqual(self.clients["other"].searches, [("road", 20, 0)])
+
+    def test_search_dedupe_keeps_distinct_publishers_sharing_a_url(self):
+        # Same share_url, different publisher fingerprints: two
+        # publishers, two results (dedupe is by url + fingerprint).
+        self.clients["sin"].results = [
+            catalog_result("a", "https://example.com/share/1", "First", "fp-one"),
+        ]
+        self.clients["other"].results = [
+            catalog_result("a-copy", "https://example.com/share/1", "First (copy)", "fp-two"),
+        ]
+        res = self.client.get("/local/catalog/search?q=road&limit=20&offset=0",
+                              headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        results = res.get_json()["results"]
+        self.assertEqual([r["entry_key"] for r in results], ["a", "a-copy"])
+
+    def test_search_drops_invalid_items_from_pools(self):
+        valid = catalog_result("good", "https://example.com/share/9", "Good")
+        invalid = [
+            "not-a-dict",
+            {**catalog_result("x1", "https://example.com/share/1"), "owner_name": 7},
+            {**catalog_result("x2", "https://example.com/share/2"), "mode": "copy"},
+            {**catalog_result("x3", "https://example.com/share/3"), "track_count": "3"},
+            {**catalog_result("x4", "https://example.com/share/4"), "track_count": True},
+            {**catalog_result("x5", "https://example.com/share/5"), "tracks": "nope"},
+            catalog_result("x6", "https://user:pass@example.com/share/6"),
+            catalog_result("x7", "ftp://example.com/share/7"),
+            {k: v for k, v in valid.items() if k != "name"},
+        ]
+        self.clients["sin"].results = [*invalid, valid]
+        self.clients["other"].results = []
+        res = self.client.get("/local/catalog/search?q=road&limit=20&offset=0",
+                              headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        results = res.get_json()["results"]
+        self.assertEqual([r["entry_key"] for r in results], ["good"])
 
 
 class TestNoPoolConfigured(unittest.TestCase):
@@ -267,6 +344,17 @@ class TestPoolClientCatalog(unittest.TestCase):
         self.assertIn("q=road+trip", url)
         self.assertIn("limit=5", url)
         self.assertIn("offset=2", url)
+
+    def test_search_sends_the_pool_key_for_legacy_pools(self):
+        # Regression: search used auth=False, so a legacy pool (no
+        # signing identity) sent NO key and SIN answered 401. The
+        # authenticated default must carry the key header.
+        body = {"results": [], "total": 0, "limit": 20, "offset": 0}
+        session = StubSession({("GET", "/v1/catalog/search"): (200, body)})
+        client = self._client(session)
+        client.search_catalog("road")
+        _method, _url, _data, headers = session.calls[0]
+        self.assertEqual((headers or {}).get("X-SIN-Key"), "pool-key")
 
 
 if __name__ == "__main__":
