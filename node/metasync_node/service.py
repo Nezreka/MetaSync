@@ -1047,6 +1047,101 @@ class NodeService:
                 })
         return {"week": week, "playlists": playlists}
 
+    # -- public playlist catalog (playlist sharing phase 3) ----------------
+    def local_catalog_publish(self, entry: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/catalog/publish: forward SoulSync's catalog entry
+        to every enabled pool. Each pool scopes the write to this node's
+        publisher identity, so the fan-out can only ever write OUR
+        entries. At least one pool accepting is a success; per-pool
+        outcomes ride along either way."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(entry, dict) or not str(entry.get("entry_key") or ""):
+            return {"ok": False, "error": "entry_key_required"}, 400
+        outcomes: list[dict[str, Any]] = []
+        first_error: str | None = None
+        accepted = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                client.publish_catalog_entry(entry)
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                accepted = True
+            except Exception as err:
+                outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                if first_error is None:
+                    first_error = str(err)
+        if accepted:
+            return {"ok": True, "pools": outcomes}, 200
+        return {"ok": False, "error": first_error or "publish_failed", "pools": outcomes}, 502
+
+    def local_catalog_unpublish(self, entry_key: str) -> tuple[dict[str, Any], int]:
+        """POST /local/catalog/unpublish: remove our entry from every
+        enabled pool. A pool answering 404 counts as success — the
+        entry is already gone there, which is the desired end state."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not entry_key:
+            return {"ok": False, "error": "entry_key_required"}, 400
+        outcomes: list[dict[str, Any]] = []
+        first_error: str | None = None
+        accepted = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                client.unpublish_catalog_entry(entry_key)
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                accepted = True
+            except PoolNotAvailable:
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                accepted = True
+            except Exception as err:
+                outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                if first_error is None:
+                    first_error = str(err)
+        if accepted:
+            return {"ok": True, "pools": outcomes}, 200
+        return {"ok": False, "error": first_error or "unpublish_failed", "pools": outcomes}, 502
+
+    def local_catalog_search(self, q: str, limit: int, offset: int) -> tuple[dict[str, Any], int]:
+        """GET /local/catalog/search: query every enabled pool, merge
+        the results (each pool's own freshest-first order preserved),
+        and dedupe by share_url — the same public playlist can be
+        published to more than one pool, and it is one result."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        results: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        errors: dict[str, str] = {}
+        first_error: str | None = None
+        answered = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                body = client.search_catalog(q, limit, offset)
+            except Exception as err:
+                errors[str(pool["id"])] = str(err)
+                if first_error is None:
+                    first_error = str(err)
+                continue
+            answered = True
+            for item in body.get("results") or []:
+                share_url = str(item.get("share_url") or "")
+                if share_url:
+                    if share_url in seen_urls:
+                        continue
+                    seen_urls.add(share_url)
+                results.append(item)
+        if not answered:
+            return {"ok": False, "error": first_error or "search_failed", "results": []}, 502
+        out: dict[str, Any] = {"results": results}
+        if errors:
+            out["errors"] = errors
+        return out, 200
+
     # -- metadata network (relay transport, DESIGN-METADATA.md section 10) --
     def _meta_relay_url(self) -> str:
         # Presence of the key is what counts as explicit: a stored

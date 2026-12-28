@@ -7,6 +7,10 @@ PERMISSION MODEL (Boulder's rule), enforced HERE, on the node's side:
     GET  /v1/index/*       (pull the published index)
     GET  /v1/playlists     (pull the pool's CANONICAL playlist data)
     GET  /v1/whoami        (check the exchange-issued credential)
+    PUT  /v1/catalog/playlists/:entryKey  (publish this node's OWN
+                           public playlist catalog entries)
+    DELETE /v1/catalog/playlists/:entryKey  (remove its own entry)
+    GET  /v1/catalog/search  (search the public playlist catalog)
 - The ADMIN operations exist only on a pool joined with role "admin"
   (Boulder's official MetaSync):
     POST /v1/aggregate     (trigger aggregation)
@@ -30,7 +34,7 @@ import json
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import requests
 
@@ -38,7 +42,10 @@ from .attestation import verify_attestation
 from .identity import NodeIdentity
 
 INDEX_KINDS = ("trending", "most-wanted", "breakouts")
-NODE_OPERATIONS = ("post_report", "get_index", "get_playlists", "get_whoami")
+NODE_OPERATIONS = (
+    "post_report", "get_index", "get_playlists", "get_whoami",
+    "publish_catalog_entry", "unpublish_catalog_entry", "search_catalog",
+)
 ADMIN_OPERATIONS = ("post_aggregate", "publish_playlists")
 
 
@@ -520,6 +527,62 @@ class PoolClient:
         if status >= 400:
             raise PoolError(f"pool {self.name} whoami failed: HTTP {status}", status=status)
         return body if isinstance(body, dict) else {}
+
+    # -- public playlist catalog (playlist sharing phase 3) -------------
+    def publish_catalog_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """Publish (or update) one of this node's OWN catalog entries.
+
+        The pool scopes the write to the publisher identity on the
+        credential, so this can never touch another publisher's entry.
+        """
+        self._require("publish_catalog_entry")
+        entry_key = str(entry.get("entry_key") or "")
+        if not entry_key:
+            raise ValueError("catalog entry has no entry_key")
+        status, body = self._request(
+            "PUT", f"/v1/catalog/playlists/{quote(entry_key, safe='')}", entry)
+        if status >= 400:
+            raise PoolError(
+                f"pool {self.name} catalog publish failed: HTTP {status} {str(body)[:200]}",
+                status=status)
+        return body if isinstance(body, dict) else {}
+
+    def unpublish_catalog_entry(self, entry_key: str) -> dict[str, Any]:
+        """Remove this node's own catalog entry. A pool 404 surfaces as
+        PoolNotAvailable so callers can treat "already gone" as done."""
+        self._require("unpublish_catalog_entry")
+        if not entry_key:
+            raise ValueError("catalog unpublish needs an entry_key")
+        status, body = self._request(
+            "DELETE", f"/v1/catalog/playlists/{quote(str(entry_key), safe='')}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no catalog entry '{entry_key}'", status=404)
+        if status >= 400:
+            raise PoolError(
+                f"pool {self.name} catalog unpublish failed: HTTP {status} {str(body)[:200]}",
+                status=status)
+        return body if isinstance(body, dict) else {}
+
+    def search_catalog(self, q: str = "", limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """Search the pool's public playlist catalog (freshest first)."""
+        self._require("search_catalog")
+        query = urlencode({"q": q, "limit": limit, "offset": offset})
+        status, body = self._request("GET", f"/v1/catalog/search?{query}", auth=False)
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no playlist catalog yet (GET /v1/catalog/search missing)",
+                status=404)
+        if status >= 400:
+            raise PoolError(
+                f"pool {self.name} catalog search failed: HTTP {status}", status=status)
+        body = body if isinstance(body, dict) else {}
+        return {
+            "results": body.get("results") or [],
+            "total": body.get("total") or 0,
+            "limit": body.get("limit"),
+            "offset": body.get("offset"),
+        }
 
     # Backwards-friendly alias.
     def whoami(self) -> dict[str, Any]:
