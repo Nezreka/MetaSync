@@ -26,6 +26,7 @@ import {
   aggregateCounts as aggregateCountsTable,
   aggregates as aggregatesTable,
   canonicalPlaylists as playlistsTable,
+  catalogPlaylists as catalogTable,
   metaRevocationState as revocationStateTable,
   metaRevokedNodes as revokedNodesTable,
   metaSeenBindings as seenBindingsTable,
@@ -50,6 +51,24 @@ export function sqlParams(cond: unknown, out: unknown[] = []): unknown[] {
   }
   if (obj.constructor?.name === "SQL" && Array.isArray(obj.queryChunks)) {
     for (const c of obj.queryChunks) sqlParams(c, out);
+  }
+  return out;
+}
+
+/** Collect the BARE string values inside a drizzle SQL object's
+ *  queryChunks (recursively). Some operators in this drizzle version
+ *  (ilike) carry their value as a bare string chunk rather than a
+ *  Param, so sqlParams misses them; StringChunk text (the SQL
+ *  keywords between values) is an object, not a bare string, and is
+ *  not collected. */
+export function sqlRawStrings(cond: unknown, out: string[] = []): string[] {
+  if (!cond || typeof cond !== "object") return out;
+  const obj = cond as Record<string, unknown>;
+  if (obj.constructor?.name === "SQL" && Array.isArray(obj.queryChunks)) {
+    for (const c of obj.queryChunks) {
+      if (typeof c === "string") out.push(c);
+      else sqlRawStrings(c, out);
+    }
   }
   return out;
 }
@@ -109,6 +128,24 @@ export interface PlaylistRow {
   name: string;
   tracks: unknown[];
   publishedAt: Date;
+}
+
+export interface CatalogRow {
+  id: string;
+  publisherKeyId: string;
+  publisherNodeId: string;
+  entryKey: string;
+  name: string;
+  description: string;
+  ownerName: string;
+  serverName: string;
+  mode: string;
+  trackCount: number;
+  tracks: unknown[];
+  searchText: string;
+  shareUrl: string;
+  publishedAt: Date;
+  updatedAt: Date;
 }
 
 class FakeQuery {
@@ -208,6 +245,49 @@ class FakeQuery {
     }
     if (this.table === playlistsTable) {
       return this.fake.playlistRows.map((r) => ({ ...r }));
+    }
+    if (this.table === catalogTable) {
+      // Two where shapes: the publisher lookup
+      // and(eq(publisherKeyId), eq(entryKey)) — exact string params,
+      // each must equal the row's publisher or entry key — and search:
+      // and(or(ilike(name), ilike(ownerName), ilike(searchText)),
+      // gt(updatedAt, cutoff)) plus a Date cutoff. NOTE: this drizzle
+      // version carries an ilike() value as a bare string chunk in the
+      // SQL object, not a Param, so sqlParams never sees it; the
+      // patterns are collected from the raw string chunks instead.
+      // ILIKE here is a literal substring match: the route escapes
+      // %, _ and backslash in q, and the fake un-escapes the pattern
+      // core the same way Postgres would.
+      let rows = this.fake.catalogRows.map((r) => ({ ...r }));
+      const params = sqlParams(this.cond);
+      const patterns = sqlRawStrings(this.cond).filter(
+        (p) => p.startsWith("%") && p.endsWith("%"),
+      );
+      const cutoff = params.find((p) => p instanceof Date) as Date | undefined;
+      if (patterns.length > 0) {
+        const needle = patterns[0]!
+          .slice(1, -1)
+          .replace(/\\(.)/g, "$1")
+          .toLowerCase();
+        rows = rows.filter(
+          (r) =>
+            r.name.toLowerCase().includes(needle) ||
+            r.ownerName.toLowerCase().includes(needle) ||
+            r.searchText.includes(needle),
+        );
+      }
+      if (cutoff) rows = rows.filter((r) => r.updatedAt > cutoff);
+      const exact = params.filter(
+        (p): p is string =>
+          typeof p === "string" &&
+          !(p.startsWith("%") && p.endsWith("%")),
+      );
+      if (exact.length > 0) {
+        rows = rows.filter((r) =>
+          exact.every((p) => p === r.publisherKeyId || p === r.entryKey),
+        );
+      }
+      return rows;
     }
     if (this.table === revocationStateTable) {
       // One-shot stale snapshot, when armed by a test: simulates a
@@ -340,6 +420,16 @@ class InsertQuery {
       else if (!existing) fake.playlistRows.push({ ...v });
       return [];
     }
+    if (this.table === catalogTable) {
+      // Upsert on (publisherKeyId, entryKey), like the playlists chain.
+      const v = rows[0] as unknown as CatalogRow;
+      const existing = fake.catalogRows.find(
+        (r) => r.publisherKeyId === v.publisherKeyId && r.entryKey === v.entryKey,
+      );
+      if (existing && this.updateSet) Object.assign(existing, this.updateSet);
+      else if (!existing) fake.catalogRows.push({ ...v });
+      return [{ ...(existing ?? v) }];
+    }
     if (this.table === revocationStateTable) {
       // Singleton row: insert only when absent (onConflictDoNothing).
       if (!fake.revocationState) {
@@ -399,6 +489,7 @@ export class FakeSinDb {
   populationRows: PopulationRow[] = [];
   aggregateRows: Record<string, unknown>[] = [];
   playlistRows: PlaylistRow[] = [];
+  catalogRows: CatalogRow[] = [];
   revocationState: RevocationStateRow | null = null;
   /** One-shot stale snapshots for meta_revocation_state reads:
    *  each queued entry is returned (instead of the live row) by the
@@ -589,6 +680,16 @@ export class FakeSinDb {
             const [week, ...keep] = sqlParams(cond) as string[];
             this.playlistRows = this.playlistRows.filter((r) => r.week !== week || keep.includes(r.key));
             return [];
+          }
+          if (table === catalogTable) {
+            // and(eq(publisherKeyId), eq(entryKey)): drop only the
+            // publisher's own row and report it as deleted.
+            const [publisherKeyId, entryKey] = sqlParams(cond) as string[];
+            const gone = this.catalogRows.filter(
+              (r) => r.publisherKeyId === publisherKeyId && r.entryKey === entryKey,
+            );
+            this.catalogRows = this.catalogRows.filter((r) => !gone.includes(r));
+            return gone.map((r) => ({ id: r.id }));
           }
           if (table === aggregateCountsTable) {
             const cutoff = param as string;
