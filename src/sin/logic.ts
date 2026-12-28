@@ -599,6 +599,13 @@ export const WHOAMI_PER_HOUR_PER_KEY = 60;
  *  (its token lasts 24h), so 10/hour only bites on abuse or a runaway
  *  client. Applied per key fingerprint AND per node id. */
 export const EXCHANGES_PER_HOUR = 10;
+/** Catalog publish tripwire: a healthy node republishes a shared
+ *  playlist when it changes, so 30/hour only bites on abuse or a
+ *  runaway client. */
+export const CATALOG_PUBLISH_PER_HOUR_PER_KEY = 30;
+/** Catalog search tripwire: browsing is interactive, so the cap is
+ *  looser than publish, but still only a tripwire. */
+export const CATALOG_SEARCH_PER_HOUR_PER_KEY = 120;
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -669,6 +676,29 @@ export class RequestRateLimiter {
    *  separately for the key bucket and the node bucket; both must fit. */
   allowExchange(bucket: string, now: Date): boolean {
     return this.allow("exchange", bucket, HOUR_MS, EXCHANGES_PER_HOUR, now);
+  }
+
+  /** One catalog publish/unpublish attempt (PUT or DELETE
+   *  /v1/catalog/playlists/:entryKey). */
+  allowCatalogPublish(bucket: string, now: Date): boolean {
+    return this.allow(
+      "catalog-publish",
+      bucket,
+      HOUR_MS,
+      CATALOG_PUBLISH_PER_HOUR_PER_KEY,
+      now,
+    );
+  }
+
+  /** One GET /v1/catalog/search attempt. */
+  allowCatalogSearch(bucket: string, now: Date): boolean {
+    return this.allow(
+      "catalog-search",
+      bucket,
+      HOUR_MS,
+      CATALOG_SEARCH_PER_HOUR_PER_KEY,
+      now,
+    );
   }
 }
 
@@ -988,6 +1018,261 @@ export function validatePlaylistsPublish(
 }
 
 /* ------------------------------------------------------------------ */
+/* Public playlist catalog (playlist sharing phase 3)                  */
+/*                                                                     */
+/* Any publisher (a portal-key node, or the operator's admin key) may  */
+/* publish ITS OWN public playlists into the catalog under its own     */
+/* publisher identity; entries are keyed by (publisher_key_id,         */
+/* entry_key), so one publisher can never touch another's entry. The   */
+/* shared env key is refused at the route: every holder shares one     */
+/* identity, so its entries could not be owner-bound. Unlike SIN's     */
+/* signal tables, a catalog entry is deliberate public data — the      */
+/* publisher chose to share the playlist, its name, and its server's   */
+/* display name — and the strict validator below is the whole defense: */
+/* nothing beyond the catalog track subset can be smuggled in.         */
+/* ------------------------------------------------------------------ */
+
+/** Catalog entries not refreshed within this many days are stale and
+ *  drop out of search results (they stay stored; a republish revives
+ *  them). */
+export const CATALOG_STALE_DAYS = 90;
+
+export const MAX_CATALOG_ENTRY_KEY_CHARS = 128;
+export const MAX_CATALOG_NAME_CHARS = 200;
+export const MAX_CATALOG_DESCRIPTION_CHARS = 2000;
+export const MAX_CATALOG_OWNER_NAME_CHARS = 120;
+export const MAX_CATALOG_SERVER_NAME_CHARS = 120;
+export const MAX_CATALOG_SHARE_URL_CHARS = 2048;
+/** Hard cap on tracks in one catalog entry. A shared playlist can be a
+ *  real library playlist, so this is far above the canonical cap. */
+export const MAX_CATALOG_TRACKS = 5000;
+/** Per-track text caps (title/artist/album), same shape as canonical. */
+export const MAX_CATALOG_TRACK_FIELD_CHARS = 512;
+export const MAX_CATALOG_TRACK_MBID_CHARS = 64;
+/** One day in ms: no real track is longer, and the cap keeps a bogus
+ *  duration from poisoning displays. */
+export const MAX_CATALOG_TRACK_DURATION_MS = 86_400_000;
+
+export type CatalogMode = "mirror" | "stream";
+
+export interface CatalogTrack {
+  title: string;
+  artist: string;
+  album?: string;
+  duration_ms?: number;
+  mbid?: string;
+}
+
+export interface CatalogPublishInput {
+  entry_key: string;
+  name: string;
+  description: string;
+  owner_name: string;
+  server_name: string;
+  mode: CatalogMode;
+  share_url: string;
+  tracks: CatalogTrack[];
+}
+
+export type CatalogValidationResult =
+  | { ok: true; value: CatalogPublishInput }
+  | { ok: false; errors: string[] };
+
+const CATALOG_FIELDS = [
+  "entry_key",
+  "name",
+  "description",
+  "owner_name",
+  "server_name",
+  "mode",
+  "share_url",
+  "tracks",
+];
+
+const CATALOG_TRACK_FIELDS = ["title", "artist", "album", "duration_ms", "mbid"];
+
+function isStringWithin(value: unknown, maxChars: number): value is string {
+  return typeof value === "string" && value.length <= maxChars;
+}
+
+/** A share URL must be an absolute http(s) URL with no userinfo: a
+ *  `user:pass@host` URL would smuggle credentials into a public
+ *  catalog and into every client that renders the link. */
+function isShareUrl(value: unknown): value is string {
+  if (!isNonEmptyString(value, MAX_CATALOG_SHARE_URL_CHARS)) return false;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  return true;
+}
+
+function validateCatalogTrack(
+  raw: unknown,
+  path: string,
+  errors: string[],
+): CatalogTrack | null {
+  if (!isPlainObject(raw)) {
+    errors.push(`${path} must be an object`);
+    return null;
+  }
+  for (const key of Object.keys(raw)) {
+    if (!CATALOG_TRACK_FIELDS.includes(key)) {
+      errors.push(`${path} has unknown field: ${key}`);
+    }
+  }
+  let ok = true;
+  if (!isNonEmptyString(raw.title, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.title must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (!isNonEmptyString(raw.artist, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.artist must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (raw.album !== undefined && !isStringWithin(raw.album, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+    errors.push(
+      `${path}.album must be a string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (raw.duration_ms !== undefined) {
+    if (
+      typeof raw.duration_ms !== "number" ||
+      !Number.isInteger(raw.duration_ms) ||
+      raw.duration_ms < 0 ||
+      raw.duration_ms > MAX_CATALOG_TRACK_DURATION_MS
+    ) {
+      errors.push(
+        `${path}.duration_ms must be an integer between 0 and ${MAX_CATALOG_TRACK_DURATION_MS}`,
+      );
+      ok = false;
+    }
+  }
+  if (raw.mbid !== undefined && !isNonEmptyString(raw.mbid, MAX_CATALOG_TRACK_MBID_CHARS)) {
+    errors.push(
+      `${path}.mbid must be a non-empty string of at most ${MAX_CATALOG_TRACK_MBID_CHARS} chars`,
+    );
+    ok = false;
+  }
+  if (!ok) return null;
+  const track: CatalogTrack = {
+    title: raw.title as string,
+    artist: raw.artist as string,
+  };
+  if (raw.album !== undefined) track.album = raw.album as string;
+  if (raw.duration_ms !== undefined) track.duration_ms = raw.duration_ms as number;
+  if (raw.mbid !== undefined) track.mbid = raw.mbid as string;
+  return track;
+}
+
+/**
+ * Validate an untrusted PUT /v1/catalog/playlists/:entryKey payload.
+ *
+ * Same strict style as validatePlaylistsPublish: unknown fields are
+ * rejected at every level. `track_count` is NOT accepted here at all —
+ * the server derives it from tracks.length, so a client can never
+ * publish a count that disagrees with the tracks it sent.
+ */
+export function validateCatalogPublish(input: unknown): CatalogValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) {
+    return { ok: false, errors: ["payload must be a JSON object"] };
+  }
+  for (const key of Object.keys(input)) {
+    if (!CATALOG_FIELDS.includes(key)) {
+      errors.push(`unknown field: ${key}`);
+    }
+  }
+  if (!isNonEmptyString(input.entry_key, MAX_CATALOG_ENTRY_KEY_CHARS)) {
+    errors.push(
+      `entry_key must be a non-empty string of at most ${MAX_CATALOG_ENTRY_KEY_CHARS} chars`,
+    );
+  }
+  if (!isNonEmptyString(input.name, MAX_CATALOG_NAME_CHARS)) {
+    errors.push(
+      `name must be a non-empty string of at most ${MAX_CATALOG_NAME_CHARS} chars`,
+    );
+  }
+  if (input.description !== undefined && !isStringWithin(input.description, MAX_CATALOG_DESCRIPTION_CHARS)) {
+    errors.push(
+      `description must be a string of at most ${MAX_CATALOG_DESCRIPTION_CHARS} chars`,
+    );
+  }
+  if (!isNonEmptyString(input.owner_name, MAX_CATALOG_OWNER_NAME_CHARS)) {
+    errors.push(
+      `owner_name must be a non-empty string of at most ${MAX_CATALOG_OWNER_NAME_CHARS} chars`,
+    );
+  }
+  if (input.server_name !== undefined && !isStringWithin(input.server_name, MAX_CATALOG_SERVER_NAME_CHARS)) {
+    errors.push(
+      `server_name must be a string of at most ${MAX_CATALOG_SERVER_NAME_CHARS} chars`,
+    );
+  }
+  if (input.mode !== "mirror" && input.mode !== "stream") {
+    errors.push("mode must be one of: mirror, stream");
+  }
+  if (!isShareUrl(input.share_url)) {
+    errors.push(
+      `share_url must be an http(s) URL of at most ${MAX_CATALOG_SHARE_URL_CHARS} chars, without userinfo`,
+    );
+  }
+  let tracks: CatalogTrack[] | null = null;
+  if (!Array.isArray(input.tracks)) {
+    errors.push("tracks must be an array");
+  } else if (input.tracks.length > MAX_CATALOG_TRACKS) {
+    errors.push(`tracks exceeds max of ${MAX_CATALOG_TRACKS} per catalog entry`);
+  } else {
+    tracks = [];
+    input.tracks.forEach((rawTrack, j) => {
+      const track = validateCatalogTrack(rawTrack, `tracks[${j}]`, errors);
+      if (track) tracks!.push(track);
+    });
+  }
+
+  if (errors.length > 0 || tracks === null) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      entry_key: input.entry_key as string,
+      name: input.name as string,
+      description: (input.description as string | undefined) ?? "",
+      owner_name: input.owner_name as string,
+      server_name: (input.server_name as string | undefined) ?? "",
+      mode: input.mode as CatalogMode,
+      share_url: input.share_url as string,
+      tracks,
+    },
+  };
+}
+
+/** The lowercase text a catalog search matches against beyond the
+ *  entry's own name/owner columns: playlist name, owner, server, and
+ *  every track's title, artist, and album. Built server-side from the
+ *  validated entry only. */
+export function catalogSearchText(value: {
+  name: string;
+  owner_name: string;
+  server_name: string;
+  tracks: CatalogTrack[];
+}): string {
+  const parts: string[] = [value.name, value.owner_name, value.server_name];
+  for (const track of value.tracks) {
+    parts.push(track.title, track.artist);
+    if (track.album !== undefined) parts.push(track.album);
+  }
+  return parts.join("\n").toLowerCase();
+}
+
+/* ------------------------------------------------------------------ */
 /* MetaSync-only access: node signatures + pool access tokens (§3A)    */
 /*                                                                     */
 /* The exchange (§3A.4) trades a raw portal key — presented once,      */
@@ -1020,6 +1305,8 @@ export const USER_TOKEN_SCOPES = [
   "playlists:read",
   "whoami:read",
   "meta:read",
+  "catalog:read",
+  "catalog:publish",
 ] as const;
 
 /** Scopes the official MetaSync receives when it exchanges its admin
