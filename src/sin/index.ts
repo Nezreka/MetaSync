@@ -121,8 +121,9 @@ import {
   interleaveByRank,
   sourcedName,
   TOP_TRACKS_KEY,
-  TOP_TRACKS_NAME,
-  topTracksFromRecordings,
+  TOP_TRACKS_BASE_NAME,
+  mergeTopTracks,
+  networkTopTrackItems,
   fillFromPublic,
   PUBLIC_FILL_CHARTS,
   type PublicFillKey,
@@ -137,6 +138,7 @@ import {
   MbResolver,
   pickTopTrackIds,
   type MbBundle,
+  type RecordingBundle,
 } from "./mb.ts";
 import { ListenBrainzCharts } from "./public-charts.ts";
 
@@ -1817,12 +1819,16 @@ app.post("/v1/compose", async (c) => {
         if (item.source !== "public") missing += 1;
         continue;
       }
+      // Spec items are release groups and artists only; recording
+      // bundles live in their own map (the Top Tracks merge below).
       const groups =
         bundle.kind === "release-group"
           ? [bundle]
-          : artistGroupPicks(bundle, chartedMbids)
-              .map((g) => bundles.get(g))
-              .filter((b): b is Extract<MbBundle, { kind: "release-group" }> => b?.kind === "release-group");
+          : bundle.kind === "artist"
+            ? artistGroupPicks(bundle, chartedMbids)
+                .map((g) => bundles.get(g))
+                .filter((b): b is Extract<MbBundle, { kind: "release-group" }> => b?.kind === "release-group")
+            : [];
       if (bundle.kind === "artist" && groups.length === 0) {
         missing += 1;
         continue;
@@ -1855,18 +1861,81 @@ app.post("/v1/compose", async (c) => {
     published.push(spec.key);
   }
 
-  // Top Tracks · from ListenBrainz: the public weekly song chart, no
-  // lookups needed (the rows carry titles, artists and covers).
-  const topTracks = topTracksFromRecordings(seeds.recordings);
-  if (topTracks.length > 0) {
-    await db
-      .insert(canonicalPlaylists)
-      .values({ week, key: TOP_TRACKS_KEY, name: TOP_TRACKS_NAME, tracks: topTracks, publishedAt: now })
-      .onConflictDoUpdate({
-        target: [canonicalPlaylists.week, canonicalPlaylists.key],
-        set: { name: TOP_TRACKS_NAME, tracks: topTracks, publishedAt: now },
-      });
-    published.push(TOP_TRACKS_KEY);
+  // Top Tracks: the network's own song chart first (listen_track —
+  // DESIGN-LISTEN-TRACK-SIGNALS.md §7), then ListenBrainz's public rows
+  // in the slots the network leaves empty. Network items resolve
+  // through MusicBrainz recording lookups, cached permanently in
+  // mb_resolutions and sharing this pass's fetch budget, paced like
+  // every other resolution. The public rows need no lookups (they
+  // carry titles, artists and covers).
+  const networkRecordings = networkTopTrackItems(rows, week);
+  const recordingBundles = new Map<string, RecordingBundle>();
+  if (networkRecordings.length > 0) {
+    const cachedRecs = await db
+      .select()
+      .from(mbResolutions)
+      .where(inArray(mbResolutions.mbid, networkRecordings.map((i) => i.mbid)));
+    for (const row of cachedRecs) {
+      if (row.bundle.kind === "recording") recordingBundles.set(row.mbid, row.bundle);
+    }
+  }
+  let missingRecordings = 0;
+  for (const item of networkRecordings) {
+    if (recordingBundles.has(item.mbid)) continue;
+    if (fetched >= budget) {
+      missingRecordings += 1;
+      continue;
+    }
+    fetched += 1;
+    try {
+      const bundle = await mbResolver.recording(item.mbid);
+      if (bundle) {
+        recordingBundles.set(item.mbid, bundle);
+        await db
+          .insert(mbResolutions)
+          .values({ mbid: item.mbid, kind: "recording", bundle })
+          .onConflictDoNothing();
+      } else {
+        missingRecordings += 1;
+      }
+    } catch {
+      // A failed lookup is retried on the next pass; never cached, never fatal.
+      missingRecordings += 1;
+    }
+  }
+  if (missingRecordings > 0) {
+    // Publish discipline mirrors the album charts: an unresolved
+    // network item holds the whole chart pending (the last good
+    // version keeps serving; the key stays out of the withdrawal
+    // set below). Public rows never block.
+    pending[TOP_TRACKS_KEY] = missingRecordings;
+  } else {
+    const merged = mergeTopTracks(
+      networkRecordings
+        .map((i) => recordingBundles.get(i.mbid))
+        .filter((b): b is RecordingBundle => b !== undefined)
+        .map((b) => ({
+          track: b.track,
+          artistKey: (b.artistMbid ?? b.artistName).toLowerCase(),
+        })),
+      seeds.recordings,
+    );
+    if (merged.tracks.length > 0) {
+      const name = sourcedName(TOP_TRACKS_BASE_NAME, merged.networkCount, merged.publicCount);
+      await db
+        .insert(canonicalPlaylists)
+        .values({ week, key: TOP_TRACKS_KEY, name, tracks: merged.tracks, publishedAt: now })
+        .onConflictDoUpdate({
+          target: [canonicalPlaylists.week, canonicalPlaylists.key],
+          set: { name, tracks: merged.tracks, publishedAt: now },
+        });
+      published.push(TOP_TRACKS_KEY);
+    } else {
+      // Neither source yielded a track: publish nothing, and keep the
+      // key out of the withdrawal set — this pass says nothing about
+      // what is stale.
+      pending[TOP_TRACKS_KEY] = 0;
+    }
   }
 
   // A chart this week's pass no longer produces (an edition whose genre

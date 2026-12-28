@@ -7,7 +7,7 @@
  * Privacy invariants baked in here (see README / SIDECAR-ARCHITECTURE-SKETCH.md §2):
  * - Signals are keyed ONLY by MusicBrainz IDs. SoulID is NOT used by SIN —
  *   SoulID belongs exclusively to the metadata MetaSync service.
- * - Exactly eight signal types exist. Anything else is rejected.
+ * - Exactly nine signal types exist. Anything else is rejected.
  * - Contributions are binary: one node can contribute at most 1 per
  *   (week, signal, MBID), and one report per approved node is accepted
  *   per week (the claim is the server's: reportClaimForKey).
@@ -43,8 +43,13 @@ export const MAX_SIGNALS_PER_TYPE = 1_000;
  *  node sends at most its top 50 albums of the week (DESIGN-LISTEN-SIGNALS.md). */
 export const MAX_LISTEN_SIGNALS = 100;
 
-/** The only eight signal types SIN accepts (DESIGN-DOWNLOAD-SIGNALS.md,
- *  DESIGN-LISTEN-SIGNALS.md). */
+/** listen_track is sharper still — fifty specific songs say more than
+ *  fifty albums — so it gets the same tight cap: the node sends at most
+ *  its top 50 tracks of the week (DESIGN-LISTEN-TRACK-SIGNALS.md). */
+export const MAX_LISTEN_TRACK_SIGNALS = 100;
+
+/** The only nine signal types SIN accepts (DESIGN-DOWNLOAD-SIGNALS.md,
+ *  DESIGN-LISTEN-SIGNALS.md, DESIGN-LISTEN-TRACK-SIGNALS.md). */
 export const SIGNAL_TYPES = [
   "watchlist_add",
   "wishlist_add",
@@ -54,12 +59,13 @@ export const SIGNAL_TYPES = [
   "download_grab",
   "download_churn",
   "listen_album",
+  "listen_track",
 ] as const;
 
 export type SignalType = (typeof SIGNAL_TYPES)[number];
 
 /** Which MBID kind each signal is keyed by (documentation + validation aid). */
-export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group"> = {
+export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group" | "recording"> = {
   watchlist_add: "artist",
   wishlist_add: "release-group",
   import_keep: "release-group",
@@ -68,10 +74,13 @@ export const SIGNAL_MBID_KIND: Record<SignalType, "artist" | "release-group"> = 
   download_grab: "release-group",
   download_churn: "release-group",
   listen_album: "release-group",
+  listen_track: "recording",
 };
 
 function signalTypeCap(type: SignalType): number {
-  return type === "listen_album" ? MAX_LISTEN_SIGNALS : MAX_SIGNALS_PER_TYPE;
+  if (type === "listen_album") return MAX_LISTEN_SIGNALS;
+  if (type === "listen_track") return MAX_LISTEN_TRACK_SIGNALS;
+  return MAX_SIGNALS_PER_TYPE;
 }
 
 /** ISO-8601 week of a UTC instant, e.g. "2026-W43" (weeks start Monday;
@@ -1865,15 +1874,29 @@ export function interleaveByRank<T extends { id: string }>(perItem: T[][], limit
 }
 
 /* ------------------------------------------------------------------ */
-/* Top Tracks · from ListenBrainz                                      */
+/* Top Tracks                                                          */
+/*                                                                     */
+/* The network's own song chart (listen_track,                       */
+/* DESIGN-LISTEN-TRACK-SIGNALS.md §7) with ListenBrainz's public       */
+/* weekly chart filling the slots the network leaves empty — the       */
+/* same arrangement as the flagship album charts, and the same         */
+/* sourced-name convention says which is which.                        */
 /* ------------------------------------------------------------------ */
 
 export const TOP_TRACKS_KEY = "top-tracks";
+/** The chart's base name, when every track in it is the network's. */
+export const TOP_TRACKS_BASE_NAME = "Top Tracks in SoulSync";
+/** The all-public name — what the chart was called before listen_track
+ *  existed, and still is whenever the network placed nothing. */
 export const TOP_TRACKS_NAME = "Top Tracks · from ListenBrainz";
 /** One artist's fan base can fill a raw weekly song chart (half of
  *  ListenBrainz's top 100 was one band the week this was built), so the
  *  chart takes at most this many songs per artist. */
 export const TOP_TRACKS_PER_ARTIST = 2;
+/** How many of the week's k-filtered listen_track counts the chart
+ *  considers, best first, before the per-artist cap and the public
+ *  fill shape the final CHART_MAX_TRACKS. */
+export const TOP_TRACKS_NETWORK_LIMIT = 50;
 
 export interface PublicRecordingRow {
   recording_mbid?: string | null;
@@ -1884,11 +1907,32 @@ export interface PublicRecordingRow {
   caa_release_mbid?: string | null;
 }
 
+/** One public row as a playlist track plus the key the per-artist cap
+ *  counts it under (first artist MBID, falling back to the name).
+ *  Null for a row that cannot be a track at all. */
+function publicRecordingTrack(
+  row: PublicRecordingRow,
+): { track: PlaylistTrack; artistKey: string } | null {
+  const id = row.recording_mbid?.toLowerCase();
+  const name = row.track_name?.trim();
+  const artist = row.artist_name?.trim();
+  if (!id || !isUuidShape(id) || !name || !artist) return null;
+  const cover = row.caa_release_mbid && isUuidShape(row.caa_release_mbid)
+    ? `https://coverartarchive.org/release/${row.caa_release_mbid}/front-250`
+    : undefined;
+  const track: PlaylistTrack = { id, name: name.slice(0, MAX_TRACK_FIELD_CHARS), artists: [{ name: artist.slice(0, MAX_TRACK_FIELD_CHARS) }] };
+  if (row.release_name?.trim()) {
+    track.album = { name: row.release_name.trim().slice(0, MAX_TRACK_FIELD_CHARS), ...(cover ? { images: [{ url: cover }] } : {}) };
+  }
+  if (cover) track.image_url = cover;
+  return { track, artistKey: (row.artist_mbids?.[0] ?? artist).toLowerCase() };
+}
+
 /**
  * ListenBrainz's public weekly song chart as a playlist: ranked rows in,
  * the top CHART_MAX_TRACKS songs out, at most TOP_TRACKS_PER_ARTIST per
  * artist, rows without a recording MBID or a name skipped. Public
- * catalogue data only; SIN collects no track-level signal from anyone.
+ * catalogue data only.
  */
 export function topTracksFromRecordings(
   rows: PublicRecordingRow[],
@@ -1900,26 +1944,92 @@ export function topTracksFromRecordings(
   const perArtistCount = new Map<string, number>();
   for (const row of rows) {
     if (out.length >= limit) break;
-    const id = row.recording_mbid?.toLowerCase();
-    const name = row.track_name?.trim();
-    const artist = row.artist_name?.trim();
-    if (!id || !isUuidShape(id) || !name || !artist || seen.has(id)) continue;
-    const artistKey = (row.artist_mbids?.[0] ?? artist).toLowerCase();
-    const count = perArtistCount.get(artistKey) ?? 0;
+    const item = publicRecordingTrack(row);
+    if (!item || seen.has(item.track.id)) continue;
+    const count = perArtistCount.get(item.artistKey) ?? 0;
     if (count >= perArtist) continue;
-    perArtistCount.set(artistKey, count + 1);
-    seen.add(id);
-    const cover = row.caa_release_mbid && isUuidShape(row.caa_release_mbid)
-      ? `https://coverartarchive.org/release/${row.caa_release_mbid}/front-250`
-      : undefined;
-    const track: PlaylistTrack = { id, name: name.slice(0, MAX_TRACK_FIELD_CHARS), artists: [{ name: artist.slice(0, MAX_TRACK_FIELD_CHARS) }] };
-    if (row.release_name?.trim()) {
-      track.album = { name: row.release_name.trim().slice(0, MAX_TRACK_FIELD_CHARS), ...(cover ? { images: [{ url: cover }] } : {}) };
-    }
-    if (cover) track.image_url = cover;
-    out.push(track);
+    perArtistCount.set(item.artistKey, count + 1);
+    seen.add(item.track.id);
+    out.push(item.track);
   }
   return out;
+}
+
+/** One network item for the Top Tracks merge: a recording that cleared
+ *  k this week, already resolved to a playlist track by the composer,
+ *  with the key the per-artist cap counts it under (the recording's
+ *  first artist MBID, falling back to the artist name). */
+export interface NetworkRecordingTrack {
+  track: PlaylistTrack;
+  artistKey: string;
+}
+
+export interface MergedTopTracks {
+  tracks: PlaylistTrack[];
+  /** How many of the published tracks are the network's own. */
+  networkCount: number;
+  /** How many came from ListenBrainz's public chart. */
+  publicCount: number;
+}
+
+/**
+ * The week's Top Tracks: the network's resolved listen_track items
+ * first, in network rank order, then ListenBrainz's public rows in
+ * the slots left, skipping recordings the network already placed.
+ * The per-artist cap applies across the whole merged chart, so a
+ * network placement spends part of its artist's allowance. Pure:
+ * resolution (and the pending discipline for unresolved network
+ * items) is the composer's job, in index.ts.
+ */
+export function mergeTopTracks(
+  network: NetworkRecordingTrack[],
+  publicRows: PublicRecordingRow[],
+  limit: number = CHART_MAX_TRACKS,
+  perArtist: number = TOP_TRACKS_PER_ARTIST,
+): MergedTopTracks {
+  const tracks: PlaylistTrack[] = [];
+  const seen = new Set<string>();
+  const perArtistCount = new Map<string, number>();
+  let networkCount = 0;
+  for (const item of network) {
+    if (tracks.length >= limit) break;
+    const id = item.track.id.toLowerCase();
+    if (seen.has(id)) continue;
+    const count = perArtistCount.get(item.artistKey) ?? 0;
+    if (count >= perArtist) continue;
+    perArtistCount.set(item.artistKey, count + 1);
+    seen.add(id);
+    tracks.push(item.track);
+    networkCount += 1;
+  }
+  let publicCount = 0;
+  for (const row of publicRows) {
+    if (tracks.length >= limit) break;
+    const item = publicRecordingTrack(row);
+    if (!item || seen.has(item.track.id)) continue;
+    const count = perArtistCount.get(item.artistKey) ?? 0;
+    if (count >= perArtist) continue;
+    perArtistCount.set(item.artistKey, count + 1);
+    seen.add(item.track.id);
+    tracks.push(item.track);
+    publicCount += 1;
+  }
+  return { tracks, networkCount, publicCount };
+}
+
+/**
+ * The week's network Top Tracks candidates: listen_track counts for
+ * `week` (aggregates are already k-filtered, so everything here is
+ * publishable), best first, ties broken by MBID so the order is
+ * stable. At most TOP_TRACKS_NETWORK_LIMIT of them.
+ */
+export function networkTopTrackItems(
+  aggregates: AggregateRow[],
+  week: string,
+  limit: number = TOP_TRACKS_NETWORK_LIMIT,
+): { mbid: string; nodeCount: number }[] {
+  return topItems(sumsFor(aggregates, week, ["listen_track"]), "release-group", limit)
+    .map((i) => ({ mbid: i.mbid, nodeCount: i.score }));
 }
 
 /** Private running counts are kept this long: once a week can no longer

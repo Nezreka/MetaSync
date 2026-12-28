@@ -45,7 +45,26 @@ export interface ArtistBundle {
   releaseGroupMbids: string[];
 }
 
-export type MbBundle = ReleaseGroupBundle | ArtistBundle;
+/**
+ * A resolved recording (DESIGN-LISTEN-TRACK-SIGNALS.md §7): everything
+ * the Top Tracks chart needs to publish one network item — the song's
+ * title and artist credit, and one release for the album name and
+ * cover. `track` is the playlist form, built once here so the cached
+ * bundle and the published chart can never disagree.
+ */
+export interface RecordingBundle {
+  mbid: string;
+  kind: "recording";
+  title: string;
+  artistName: string;
+  artistMbid?: string;
+  releaseName?: string;
+  releaseMbid?: string;
+  releaseGroupMbid?: string;
+  track: PlaylistTrack;
+}
+
+export type MbBundle = ReleaseGroupBundle | ArtistBundle | RecordingBundle;
 
 type FetchFn = (url: string, init: { headers: Record<string, string> }) => Promise<{
   ok: boolean;
@@ -147,6 +166,66 @@ interface MbArtistJson {
   "release-groups"?: { id: string; "primary-type"?: string }[];
 }
 
+interface MbRecordingRelease {
+  id: string;
+  title?: string;
+  date?: string;
+  status?: string;
+  "release-group"?: { id: string };
+}
+
+interface MbRecordingJson {
+  id: string;
+  title?: string;
+  length?: number;
+  "artist-credit"?: MbArtistCredit[];
+  releases?: MbRecordingRelease[];
+}
+
+/** The release a recording bundle names: the earliest Official one,
+ *  the same preference pickReleaseId applies to release groups. A
+ *  recording with no Official release falls back to its earliest. */
+export function pickRecordingRelease(recording: MbRecordingJson): MbRecordingRelease | null {
+  const releases = (recording.releases ?? []).filter((r) => r.id);
+  if (releases.length === 0) return null;
+  const official = releases.filter((r) => (r.status ?? "Official") === "Official");
+  const pool = official.length > 0 ? official : releases;
+  const sorted = [...pool].sort((a, b) => String(a.date ?? "9999").localeCompare(String(b.date ?? "9999")));
+  return sorted[0] ?? null;
+}
+
+export function recordingBundle(recording: MbRecordingJson): RecordingBundle {
+  const release = pickRecordingRelease(recording);
+  const releaseGroupMbid = release?.["release-group"]?.id;
+  const cover = releaseGroupMbid
+    ? coverArtUrl(releaseGroupMbid)
+    : release
+      ? `https://coverartarchive.org/release/${release.id}/front-500`
+      : undefined;
+  const title = recording.title ?? "Unknown Track";
+  const track: PlaylistTrack = {
+    id: recording.id,
+    name: title,
+    artists: creditArtists(recording["artist-credit"]),
+  };
+  if (release?.title) {
+    track.album = { name: release.title, ...(cover ? { images: [{ url: cover }] } : {}) };
+  }
+  if (recording.length !== undefined) track.duration_ms = recording.length;
+  if (cover) track.image_url = cover;
+  return {
+    mbid: recording.id,
+    kind: "recording",
+    title,
+    artistName: creditName(recording["artist-credit"]),
+    artistMbid: recording["artist-credit"]?.[0]?.artist?.id,
+    ...(release?.title ? { releaseName: release.title } : {}),
+    ...(release ? { releaseMbid: release.id } : {}),
+    ...(releaseGroupMbid ? { releaseGroupMbid } : {}),
+    track,
+  };
+}
+
 export function artistBundle(artist: MbArtistJson): ArtistBundle {
   const groups = (artist["release-groups"] ?? [])
     .filter((g) => g.id && (g["primary-type"] ?? "Album") === "Album")
@@ -212,6 +291,16 @@ export class MbResolver {
     )) as MbArtistJson;
     return artistBundle(artist);
   }
+
+  /** One recording lookup for the Top Tracks chart: title, artist
+   *  credit, and its releases (the bundle names the earliest Official
+   *  one, for the album name and cover). */
+  async recording(mbid: string): Promise<RecordingBundle | null> {
+    const recording = (await this.getJson(
+      `/recording/${mbid}?inc=artists+releases&fmt=json`,
+    )) as MbRecordingJson;
+    return recordingBundle(recording);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -220,8 +309,9 @@ export class MbResolver {
 /* A charted album becomes at most CHART_TRACKS_PER_ALBUM tracks, not   */
 /* its whole tracklist. "Most popular" comes from ListenBrainz's public */
 /* per-recording listen statistics — catalogue-wide data about the      */
-/* recordings, nothing from SIN's users. SIN itself never collects      */
-/* track-level signals (DESIGN-LISTEN-SIGNALS.md §1, DATA.md §14).       */
+/* recordings, nothing from SIN's users. (The one track-level signal   */
+/* SIN does collect, listen_track, feeds only the Top Tracks chart:    */
+/* DESIGN-LISTEN-TRACK-SIGNALS.md §7.)                                  */
 /* ------------------------------------------------------------------ */
 
 /** Tracks each charted album contributes to a playlist: its two most
