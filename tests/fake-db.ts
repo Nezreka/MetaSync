@@ -13,6 +13,11 @@
  * one place SQL text IS the meaning) and models it as an async mutex
  * released when the holding transaction() call ends — the same
  * serialization the production statement provides across isolates.
+ * The catalog publish cap takes the same statement (keyed by
+ * hashtext(publisherKeyId) in production); the fake's single mutex
+ * serializes ALL advisory locks regardless of key, which is
+ * strictly stronger than production's per-publisher keying and
+ * therefore faithful for the cap's no-overshoot invariant.
  * The mutex is faithful for interleavings driven through the fake's
  * await points; rollback is NOT modeled (a throwing transaction
  * leaves its writes in place — pre-existing limitation, and the

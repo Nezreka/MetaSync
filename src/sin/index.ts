@@ -2311,6 +2311,52 @@ export async function publishCatalogEntry(
   };
 }
 
+export type CatalogPublishOutcome =
+  | { capped: true; published: number }
+  | { capped: false; entry: CatalogPublicEntry; created: boolean };
+
+/**
+ * Publish one entry under the per-publisher cap, atomically: the
+ * cap check (catalogPublishCapState) and the upsert
+ * (publishCatalogEntry) run inside ONE transaction serialized per
+ * publisher by pg_advisory_xact_lock(hashtext(publisherKeyId)) —
+ * the same advisory-lock pattern the revocation sync uses, with a
+ * per-publisher key so unrelated publishers never block each
+ * other. Without it, the check and the write were two separate
+ * unlocked operations: N concurrent first-publishes by a publisher
+ * sitting at limit−1 could ALL pass the check and overshoot the
+ * cap by N. The lock is transaction-scoped, so it releases on
+ * commit/rollback with no separate unlock step.
+ */
+export async function publishCatalogEntryWithinCap(
+  db: SinDb,
+  publisher: CatalogPublisher,
+  input: CatalogPublishInput,
+  now: Date = new Date(),
+): Promise<CatalogPublishOutcome> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`,
+    );
+    const txDb = tx as unknown as SinDb;
+    const cap = await catalogPublishCapState(
+      txDb,
+      publisher.publisherKeyId,
+      input.entry_key,
+    );
+    if (!cap.exists && cap.published >= CATALOG_PUBLISH_LIMIT) {
+      return { capped: true, published: cap.published };
+    }
+    const { entry, created } = await publishCatalogEntry(
+      txDb,
+      publisher,
+      input,
+      now,
+    );
+    return { capped: false, entry, created };
+  });
+}
+
 /** Delete the publisher's own entry; false when no such row exists
  *  (never published, or owned by someone else — the same answer). */
 export async function unpublishCatalogEntry(
@@ -2469,30 +2515,28 @@ app.put("/v1/catalog/playlists/:entryKey", async (c) => {
   if ("response" in found) return found.response;
   // Per-publisher publish cap: a NEW entry is refused once the
   // publisher already holds CATALOG_PUBLISH_LIMIT entries; updating
-  // an entry they already own is always allowed. Checked before any
-  // write. The error code is part of the cross-repo contract —
-  // SoulSync turns it into user words on its side.
-  const cap = await catalogPublishCapState(
-    found.db,
-    publisher.publisherKeyId,
-    validation.value.entry_key,
-  );
-  if (!cap.exists && cap.published >= CATALOG_PUBLISH_LIMIT) {
-    return c.json(
-      {
-        error: "publish_cap_reached",
-        limit: CATALOG_PUBLISH_LIMIT,
-        published: cap.published,
-      },
-      403,
-    );
-  }
-  const { entry, created } = await publishCatalogEntry(
+  // an entry they already own is always allowed. The check and the
+  // write happen inside one per-publisher-locked transaction
+  // (publishCatalogEntryWithinCap), so concurrent first-publishes
+  // cannot race past the cap. The error code is part of the
+  // cross-repo contract — SoulSync turns it into user words on
+  // its side.
+  const outcome = await publishCatalogEntryWithinCap(
     found.db,
     publisher,
     validation.value,
   );
-  return c.json(entry, created ? 201 : 200);
+  if (outcome.capped) {
+    return c.json(
+      {
+        error: "publish_cap_reached",
+        limit: CATALOG_PUBLISH_LIMIT,
+        published: outcome.published,
+      },
+      403,
+    );
+  }
+  return c.json(outcome.entry, outcome.created ? 201 : 200);
 });
 
 app.delete("/v1/catalog/playlists/:entryKey", async (c) => {

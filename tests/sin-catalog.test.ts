@@ -947,6 +947,33 @@ describe("catalog routes (fake db, portal tokens)", () => {
     assert.equal(fake.catalogRows.length, 20);
   });
 
+  test("publish cap holds under concurrent first-publishes (no overshoot past 10)", async () => {
+    const { app, fake, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    const publish = (key: string) =>
+      tokenCall(app, token, nodeA, "PUT",
+        `/v1/catalog/playlists/${key}`,
+        JSON.stringify(entry({ entry_key: key, name: `List ${key}` })));
+
+    // Publisher sits at 9 of 10.
+    for (let i = 1; i <= 9; i++) {
+      assert.equal((await publish(`seed-${i}`)).status, 201);
+    }
+    assert.equal(fake.catalogRows.length, 9);
+
+    // Five concurrent first-publishes race for the one free slot:
+    // the cap check + upsert run in one transaction serialized by
+    // a per-publisher advisory lock, so exactly one wins and the
+    // other four are refused — never an overshoot.
+    const results = await Promise.all(
+      ["race-1", "race-2", "race-3", "race-4", "race-5"].map(publish),
+    );
+    const statuses = results.map((r) => r.status).sort();
+    assert.deepEqual(statuses, [201, 403, 403, 403, 403]);
+    assert.equal(fake.catalogRows.length, 10);
+    assert.ok(fake.advisoryLockAcquisitions >= 14);
+  });
+
   test("genres round-trip into search results; the genre filter is exact and case-insensitive", async () => {
     const { app, nodeA } = await setup();
     const token = await exchangeForToken(app, RAW_A, nodeA);
