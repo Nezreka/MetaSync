@@ -77,6 +77,17 @@ def check_pool_url(url: str, *, allow_insecure: bool = False) -> None:
         )
 
 
+def _js_string_length(value: str) -> int:
+    """Length the way JavaScript (and therefore the SIN validator)
+    counts it: UTF-16 code units, not Unicode code points. An
+    astral character (most emoji) is 1 to Python's len() but 2 to
+    JS .length, so a 21-emoji genre is 21 chars here and 42 at SIN
+    — measuring the Python way would let through fields SIN then
+    rejects. surrogatepass keeps a lone surrogate (possible in
+    pool-supplied JSON) countable as the 1 unit JS sees."""
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _clean_catalog_string_list(value: Any, max_items: int, max_chars: int,
                                *, lowercase: bool = False) -> list[str] | None:
     """Normalize a genres/user_tags-style field from a pool result.
@@ -98,7 +109,7 @@ def _clean_catalog_string_list(value: Any, max_items: int, max_chars: int,
             continue
         seen.add(cleaned)
         out.append(cleaned)
-    if len(out) > max_items or any(len(v) > max_chars for v in out):
+    if len(out) > max_items or any(_js_string_length(v) > max_chars for v in out):
         return None
     return out
 
@@ -1145,6 +1156,7 @@ class NodeService:
             return {"ok": False, "error": "entry_key_required"}, 400
         outcomes: list[dict[str, Any]] = []
         first_error: str | None = None
+        first_coded_error: str | None = None
         accepted = False
         for pool in pools:
             client = self.pool_client(pool)
@@ -1155,18 +1167,22 @@ class NodeService:
             except Exception as err:
                 outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
                 if first_error is None:
-                    # A pool's machine-readable error code (e.g.
-                    # SIN's "publish_cap_reached") is the response
-                    # error verbatim — SoulSync turns codes into user
-                    # words on its side. Anything else keeps the
-                    # human message.
-                    first_error = (
-                        err.code if isinstance(err, PoolError) and err.code
-                        else str(err)
-                    )
+                    first_error = str(err)
+                # A pool's machine-readable error code (e.g. SIN's
+                # "publish_cap_reached") outranks an earlier pool's
+                # human message: SoulSync turns codes into user
+                # words on its side, and a network failure on pool 1
+                # must not mask pool 2's coded refusal. The FIRST
+                # coded error wins among coded failures.
+                if first_coded_error is None and isinstance(err, PoolError) and err.code:
+                    first_coded_error = err.code
         if accepted:
             return {"ok": True, "pools": outcomes}, 200
-        return {"ok": False, "error": first_error or "publish_failed", "pools": outcomes}, 502
+        return {
+            "ok": False,
+            "error": first_coded_error or first_error or "publish_failed",
+            "pools": outcomes,
+        }, 502
 
     def local_catalog_unpublish(self, entry_key: str) -> tuple[dict[str, Any], int]:
         """POST /local/catalog/unpublish: remove our entry from every

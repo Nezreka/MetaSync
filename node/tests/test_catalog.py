@@ -223,6 +223,28 @@ class TestLocalCatalogUnpublishPartialFailure(CatalogCase):
         self.assertEqual(res.status_code, 200)
         self.assertTrue(res.get_json()["ok"])
 
+    def test_publish_coded_error_from_a_later_pool_wins_over_an_earlier_human_error(self):
+        # Pool order is sin, other: sin fails with a network-style
+        # PoolError carrying NO code, other refuses with SIN's
+        # publish_cap_reached code. The top-level error must be the
+        # code exactly — SoulSync turns codes into user words — not
+        # the first pool's human message.
+        self.clients["sin"].publish_error = PoolError(
+            "pool SIN network unreachable", status=0)
+        self.clients["other"].publish_error = PoolError(
+            "pool OTHER catalog publish failed: HTTP 403 "
+            "{'error': 'publish_cap_reached', 'limit': 10, 'published': 10}",
+            status=403, code="publish_cap_reached")
+        res = self.client.post("/local/catalog/publish", json=ENTRY, headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        body = res.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "publish_cap_reached")
+        # Per-pool outcomes keep their human messages.
+        outcomes = {o["pool"]: o["error"] for o in body["pools"]}
+        self.assertIn("network unreachable", outcomes["sin"])
+        self.assertIn("publish_cap_reached", outcomes["other"])
+
 
 class TestLocalCatalogSearchMerge(CatalogCase):
     pool_ids = ("sin", "other")
@@ -303,6 +325,32 @@ class TestLocalCatalogSearchMerge(CatalogCase):
         self.assertNotIn("user_tags", results["t"])
         self.assertNotIn("genres", results["n"])
         self.assertNotIn("user_tags", results["n"])
+
+    def test_search_tag_field_lengths_are_measured_in_utf16_units_like_sin(self):
+        # SIN counts string length in JS UTF-16 code units; an
+        # astral emoji is 2 units there but 1 Python code point.
+        # 21 emoji fit the 40-char genre cap the Python way (21)
+        # but not the SIN way (42), so the field must be dropped;
+        # 20 emoji (40 units) is exactly at the cap and is kept.
+        over = {
+            **catalog_result("over", "https://example.com/share/20", "Over"),
+            "genres": ["\U0001f3b5" * 21],
+            "user_tags": ["\U0001f3b5" * 13],  # 26 units > the 24 cap
+        }
+        at_cap = {
+            **catalog_result("atcap", "https://example.com/share/21", "At Cap"),
+            "genres": ["\U0001f3b5" * 20],
+            "user_tags": ["\U0001f3b5" * 12],  # exactly 24 units
+        }
+        self.clients["sin"].results = [over, at_cap]
+        self.clients["other"].results = []
+        res = self.client.get("/local/catalog/search?q=road", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        results = {r["entry_key"]: r for r in res.get_json()["results"]}
+        self.assertNotIn("genres", results["over"])
+        self.assertNotIn("user_tags", results["over"])
+        self.assertEqual(results["atcap"]["genres"], ["\U0001f3b5" * 20])
+        self.assertEqual(results["atcap"]["user_tags"], ["\U0001f3b5" * 12])
 
     def test_search_drops_invalid_items_from_pools(self):
         valid = catalog_result("good", "https://example.com/share/9", "Good")
