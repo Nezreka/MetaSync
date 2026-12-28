@@ -68,6 +68,7 @@ import {
   base64UrlEncode,
   buildBindingAttestation,
   catalogSearchText,
+  CATALOG_PUBLISH_LIMIT,
   CATALOG_STALE_DAYS,
   computeBreakouts,
   computeMostWanted,
@@ -2158,6 +2159,8 @@ export interface CatalogPublicEntry {
   owner_name: string;
   server_name: string;
   mode: string;
+  genres: string[];
+  user_tags: string[];
   track_count: number;
   tracks: CatalogRow["tracks"];
   share_url: string;
@@ -2175,6 +2178,8 @@ function catalogPublicEntry(row: CatalogRow): CatalogPublicEntry {
     owner_name: row.ownerName,
     server_name: row.serverName,
     mode: row.mode,
+    genres: row.genres ?? [],
+    user_tags: row.userTags ?? [],
     track_count: row.trackCount,
     tracks: row.tracks,
     share_url: row.shareUrl,
@@ -2209,6 +2214,42 @@ function catalogPublisher(auth: KeyAuth): CatalogPublisher | null {
 }
 
 /**
+ * Publish-cap state for one publisher: whether `entryKey` is already
+ * one of the publisher's own entries (an update — always allowed),
+ * and how many entries the publisher currently holds. The cap is per
+ * publisher_key_id — the same identity that owns entries (a portal
+ * key id, or "admin") — counted with a plain COUNT over that
+ * publisher's rows, so a DELETE frees a slot naturally.
+ */
+export async function catalogPublishCapState(
+  db: SinDb,
+  publisherKeyId: string,
+  entryKey: string,
+): Promise<{ exists: boolean; published: number }> {
+  const existing = await db
+    .select({ id: catalogPlaylists.id })
+    .from(catalogPlaylists)
+    .where(
+      and(
+        eq(catalogPlaylists.publisherKeyId, publisherKeyId),
+        eq(catalogPlaylists.entryKey, entryKey),
+      ),
+    )
+    .limit(1);
+  if (existing.length > 0) return { exists: true, published: 0 };
+  const countRows = await db
+    .select({ total: count() })
+    .from(catalogPlaylists)
+    .where(eq(catalogPlaylists.publisherKeyId, publisherKeyId));
+  return {
+    exists: false,
+    published: Number(
+      (countRows[0] as { total: number } | undefined)?.total ?? 0,
+    ),
+  };
+}
+
+/**
  * Insert or update one catalog entry for `publisher`, as a single
  * atomic upsert on (publisher_key_id, entry_key) — no
  * select-then-insert window in which a concurrent first publish
@@ -2234,12 +2275,16 @@ export async function publishCatalogEntry(
     ownerName: input.owner_name,
     serverName: input.server_name,
     mode: input.mode,
+    genres: input.genres,
+    userTags: input.user_tags,
     trackCount: input.tracks.length,
     tracks: input.tracks,
     searchText: catalogSearchText({
       name: input.name,
       owner_name: input.owner_name,
       server_name: input.server_name,
+      genres: input.genres,
+      user_tags: input.user_tags,
       tracks: input.tracks,
     }),
     shareUrl: input.share_url,
@@ -2295,8 +2340,10 @@ export async function unpublishCatalogEntry(
  * page query, a separate COUNT for `total`) — matching rows' full
  * track lists are never loaded just to slice a page in memory.
  * Ordering is updated_at DESC with id DESC as the tiebreak, so rows
- * sharing a timestamp still page deterministically. Exported for
- * tests.
+ * sharing a timestamp still page deterministically. The optional
+ * `genre` / `tag` filters are case-insensitive exact matches against
+ * the entry's genres / user_tags respectively, and compose with `q`
+ * (all filters apply). Exported for tests.
  */
 export async function searchCatalog(
   db: SinDb,
@@ -2304,17 +2351,39 @@ export async function searchCatalog(
   limit: number,
   offset: number,
   now: Date = new Date(),
+  genre: string = "",
+  tag: string = "",
 ): Promise<{ results: CatalogPublicEntry[]; total: number }> {
   const cutoff = new Date(now.getTime() - CATALOG_STALE_DAYS * 86_400_000);
   const pattern = `%${q.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%`;
-  const where = and(
+  const conditions = [
     or(
       ilike(catalogPlaylists.name, pattern),
       ilike(catalogPlaylists.ownerName, pattern),
       ilike(catalogPlaylists.searchText, pattern),
     ),
     gt(catalogPlaylists.updatedAt, cutoff),
-  );
+  ];
+  // Genre filter: case-insensitive EXACT match against any of the
+  // entry's genre tags (never a substring, and genres only — user
+  // tags are matched by the separate `tag` filter below). Expressed
+  // as an EXISTS over the jsonb array so it composes with the q
+  // match, the stale cutoff, and the SQL count/pagination: `total`
+  // reflects the filter too.
+  const genreNeedle = genre.trim().slice(0, 40).toLowerCase();
+  if (genreNeedle) {
+    conditions.push(
+      sql`exists (select 1 from jsonb_array_elements_text(${catalogPlaylists.genres}) as genre_elem(tag_text) where lower(tag_text) = ${genreNeedle})`,
+    );
+  }
+  // Tag filter: the same exact-match shape over user_tags.
+  const tagNeedle = tag.trim().slice(0, 40).toLowerCase();
+  if (tagNeedle) {
+    conditions.push(
+      sql`exists (select 1 from jsonb_array_elements_text(${catalogPlaylists.userTags}) as usertag_elem(tag_text) where lower(tag_text) = ${tagNeedle})`,
+    );
+  }
+  const where = and(...conditions);
   const countRows = await db
     .select({ total: count() })
     .from(catalogPlaylists)
@@ -2398,6 +2467,26 @@ app.put("/v1/catalog/playlists/:entryKey", async (c) => {
   }
   const found = requireDb();
   if ("response" in found) return found.response;
+  // Per-publisher publish cap: a NEW entry is refused once the
+  // publisher already holds CATALOG_PUBLISH_LIMIT entries; updating
+  // an entry they already own is always allowed. Checked before any
+  // write. The error code is part of the cross-repo contract —
+  // SoulSync turns it into user words on its side.
+  const cap = await catalogPublishCapState(
+    found.db,
+    publisher.publisherKeyId,
+    validation.value.entry_key,
+  );
+  if (!cap.exists && cap.published >= CATALOG_PUBLISH_LIMIT) {
+    return c.json(
+      {
+        error: "publish_cap_reached",
+        limit: CATALOG_PUBLISH_LIMIT,
+        published: cap.published,
+      },
+      403,
+    );
+  }
   const { entry, created } = await publishCatalogEntry(
     found.db,
     publisher,
@@ -2461,6 +2550,9 @@ app.get("/v1/catalog/search", async (c) => {
     c.req.query("q") ?? "",
     limit,
     offset,
+    new Date(),
+    c.req.query("genre") ?? "",
+    c.req.query("tag") ?? "",
   );
   return c.json({ results, total, limit, offset });
 });

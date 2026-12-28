@@ -200,6 +200,8 @@ interface PublicEntry {
   entry_key: string;
   publisher_fingerprint: string;
   name: string;
+  genres: string[];
+  user_tags: string[];
   track_count: number;
   tracks: unknown[];
   published_at: string;
@@ -339,6 +341,89 @@ describe("catalog publish validation", () => {
     for (const needle of ["road trip anthems", "alice", "alice's server", "highway song", "the wanderers", "open road"]) {
       assert.ok(text.includes(needle), `search text should include ${needle}`);
     }
+  });
+
+  test("genres default to [], are stored trimmed and deduped preserving order", () => {
+    const absent = validateCatalogPublish(entry());
+    assert.equal(absent.ok, true);
+    if (absent.ok) assert.deepEqual(absent.value.genres, []);
+
+    const result = validateCatalogPublish({
+      ...entry(),
+      genres: [" Rock ", "Indie", "Rock"],
+    });
+    assert.equal(result.ok, true);
+    if (result.ok) assert.deepEqual(result.value.genres, ["Rock", "Indie"]);
+  });
+
+  test("rejects invalid genres: 4+ tags, blank, overlong, non-string, non-array", () => {
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["a", "b", "c", "d"] }).ok,
+      false,
+    );
+    assert.equal(validateCatalogPublish({ ...entry(), genres: ["  "] }).ok, false);
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["x".repeat(41)] }).ok,
+      false,
+    );
+    assert.equal(validateCatalogPublish({ ...entry(), genres: [7] }).ok, false);
+    assert.equal(validateCatalogPublish({ ...entry(), genres: "rock" }).ok, false);
+    // Exactly at the caps is fine.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), genres: ["x".repeat(40), "b", "c"] }).ok,
+      true,
+    );
+  });
+
+  test("user_tags default to [] and normalize on ingest: trim, lowercase, drop blanks, dedupe", () => {
+    const absent = validateCatalogPublish(entry());
+    assert.equal(absent.ok, true);
+    if (absent.ok) assert.deepEqual(absent.value.user_tags, []);
+
+    const result = validateCatalogPublish({
+      ...entry(),
+      user_tags: [" Road Trip ", "ROAD TRIP", "night-drive", "  ", "Night-Drive"],
+    });
+    assert.equal(result.ok, true);
+    if (result.ok) assert.deepEqual(result.value.user_tags, ["road trip", "night-drive"]);
+  });
+
+  test("user_tags caps apply AFTER normalization: 9 distinct or a 25-char tag is rejected", () => {
+    const nine = Array.from({ length: 9 }, (_, i) => `tag${i}`);
+    assert.equal(validateCatalogPublish({ ...entry(), user_tags: nine }).ok, false);
+    assert.equal(
+      validateCatalogPublish({ ...entry(), user_tags: ["x".repeat(25)] }).ok,
+      false,
+    );
+    assert.equal(validateCatalogPublish({ ...entry(), user_tags: [7] }).ok, false);
+    assert.equal(validateCatalogPublish({ ...entry(), user_tags: "rock" }).ok, false);
+    // 10 raw tags that normalize down to 2 are fine.
+    const dupes = validateCatalogPublish({
+      ...entry(),
+      user_tags: ["A", "a", " A ", "b", "B", "b ", "a", "B", "A", "b"],
+    });
+    assert.equal(dupes.ok, true);
+    if (dupes.ok) assert.deepEqual(dupes.value.user_tags, ["a", "b"]);
+    // Exactly at the caps is fine.
+    const eight = Array.from({ length: 8 }, (_, i) => `tag${i}`);
+    assert.equal(validateCatalogPublish({ ...entry(), user_tags: eight }).ok, true);
+    assert.equal(
+      validateCatalogPublish({ ...entry(), user_tags: ["x".repeat(24)] }).ok,
+      true,
+    );
+  });
+
+  test("catalogSearchText covers genres and user tags", () => {
+    const text = catalogSearchText({
+      name: "Mix",
+      owner_name: "Alice",
+      server_name: "",
+      genres: ["Shoegaze"],
+      user_tags: ["night-drive"],
+      tracks: [],
+    });
+    assert.ok(text.includes("shoegaze"));
+    assert.ok(text.includes("night-drive"));
   });
 });
 
@@ -703,5 +788,160 @@ describe("catalog routes (fake db, portal tokens)", () => {
     const body = (await res.json()) as { error: string; details: string[] };
     assert.equal(body.error, "invalid_catalog_entry");
     assert.ok(body.details.length > 0);
+  });
+
+  test("publish cap: 10 entries per publisher, the 11th is refused, updates and deletes free slots", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const publish = async (
+      token: string,
+      node: NodeKeys,
+      key: string,
+    ) =>
+      tokenCall(app, token, node, "PUT",
+        `/v1/catalog/playlists/${key}`,
+        JSON.stringify(entry({ entry_key: key, name: `List ${key}` })));
+
+    // Publisher A fills all 10 slots.
+    for (let i = 1; i <= 10; i++) {
+      const res = await publish(tokenA, nodeA, `a-${i}`);
+      assert.equal(res.status, 201, `publish a-${i}`);
+    }
+    assert.equal(fake.catalogRows.length, 10);
+
+    // The 11th distinct entry is refused with the contract body.
+    const refused = await publish(tokenA, nodeA, "a-11");
+    assert.equal(refused.status, 403);
+    assert.deepEqual(await refused.json(), {
+      error: "publish_cap_reached",
+      limit: 10,
+      published: 10,
+    });
+    assert.equal(fake.catalogRows.length, 10);
+
+    // Re-PUT of an entry A already owns is an update — allowed at cap.
+    const update = await publish(tokenA, nodeA, "a-1");
+    assert.equal(update.status, 200);
+    assert.equal(fake.catalogRows.length, 10);
+
+    // DELETE frees a slot; a fresh publish succeeds again.
+    const removed = await tokenCall(app, tokenA, nodeA, "DELETE",
+      "/v1/catalog/playlists/a-2");
+    assert.equal(removed.status, 200);
+    const afterDelete = await publish(tokenA, nodeA, "a-11");
+    assert.equal(afterDelete.status, 201);
+    assert.equal(fake.catalogRows.length, 10);
+
+    // Publisher B has its own separate 10.
+    for (let i = 1; i <= 10; i++) {
+      const res = await publish(tokenB, nodeB, `b-${i}`);
+      assert.equal(res.status, 201, `publish b-${i}`);
+    }
+    const bRefused = await publish(tokenB, nodeB, "b-11");
+    assert.equal(bRefused.status, 403);
+    assert.deepEqual(await bRefused.json(), {
+      error: "publish_cap_reached",
+      limit: 10,
+      published: 10,
+    });
+    assert.equal(fake.catalogRows.length, 20);
+  });
+
+  test("genres round-trip into search results; the genre filter is exact and case-insensitive", async () => {
+    const { app, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    const published = await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/road-trip",
+      JSON.stringify(entry({ genres: [" Rock ", "Indie"] })));
+    assert.equal(published.status, 201);
+    const publishedBody = (await published.json()) as PublicEntry;
+    assert.deepEqual(publishedBody.genres, ["Rock", "Indie"]);
+    assert.deepEqual(publishedBody.user_tags, []);
+
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/chill",
+      JSON.stringify(entry({
+        entry_key: "chill",
+        name: "Chill Evenings",
+        genres: ["ambient"],
+        tracks: [{ title: "Slow River", artist: "Fern" }],
+      })));
+
+    const searchAs = async (qs: string) => {
+      const res = await tokenCall(app, token, nodeA, "GET", `/v1/catalog/search?${qs}`);
+      assert.equal(res.status, 200);
+      return (await res.json()) as { results: PublicEntry[]; total: number };
+    };
+
+    // Round-trip: the browse result carries the stored genres.
+    const browse = await searchAs("q=");
+    const roadTrip = browse.results.find((r) => r.entry_key === "road-trip");
+    assert.deepEqual(roadTrip?.genres, ["Rock", "Indie"]);
+
+    // Exact, case-insensitive; total reflects the filter.
+    const rock = await searchAs("genre=ROCK");
+    assert.equal(rock.total, 1);
+    assert.equal(rock.results[0]?.entry_key, "road-trip");
+    // A substring of a tag does not match.
+    assert.equal((await searchAs("genre=roc")).total, 0);
+    assert.equal((await searchAs("genre=rocky")).total, 0);
+    // Genre and q compose: both must apply.
+    assert.equal((await searchAs("genre=rock&q=highway")).total, 1);
+    assert.equal((await searchAs("genre=rock&q=slow")).total, 0);
+    assert.equal((await searchAs("genre=ambient&q=slow")).total, 1);
+    // A genre word also matches plain q via search_text.
+    assert.equal((await searchAs("q=ambient")).total, 1);
+  });
+
+  test("user_tags round-trip normalized; q matches them; the tag filter is exact and composes", async () => {
+    const { app, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    const published = await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/road-trip",
+      JSON.stringify(entry({
+        genres: ["Rock"],
+        user_tags: [" Night-Drive ", "NIGHT-DRIVE", "Sunset"],
+      })));
+    assert.equal(published.status, 201);
+    const publishedBody = (await published.json()) as PublicEntry;
+    assert.deepEqual(publishedBody.user_tags, ["night-drive", "sunset"]);
+    assert.deepEqual(publishedBody.genres, ["Rock"]);
+
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/chill",
+      JSON.stringify(entry({
+        entry_key: "chill",
+        name: "Chill Evenings",
+        genres: ["ambient"],
+        user_tags: ["night-drive"],
+        tracks: [{ title: "Slow River", artist: "Fern" }],
+      })));
+
+    const searchAs = async (qs: string) => {
+      const res = await tokenCall(app, token, nodeA, "GET", `/v1/catalog/search?${qs}`);
+      assert.equal(res.status, 200);
+      return (await res.json()) as { results: PublicEntry[]; total: number };
+    };
+
+    // q matches a user tag via search_text (both entries carry it).
+    assert.equal((await searchAs("q=night-drive")).total, 2);
+    assert.equal((await searchAs("q=sunset")).total, 1);
+
+    // Tag filter: exact, case-insensitive; a substring does not match.
+    const tag = await searchAs("tag=Night-Drive");
+    assert.equal(tag.total, 2);
+    assert.equal((await searchAs("tag=night")).total, 0);
+    assert.equal((await searchAs("tag=sunset")).total, 1);
+
+    // The genre filter stays genres-only: "night-drive" is a user
+    // tag, not a genre, and "rock" is a genre, not a user tag.
+    assert.equal((await searchAs("genre=night-drive")).total, 0);
+    assert.equal((await searchAs("tag=rock")).total, 0);
+
+    // tag + genre + q all compose.
+    assert.equal((await searchAs("tag=night-drive&genre=rock&q=highway")).total, 1);
+    assert.equal((await searchAs("tag=night-drive&genre=ambient&q=highway")).total, 0);
+    assert.equal((await searchAs("tag=sunset&genre=rock")).total, 1);
   });
 });
