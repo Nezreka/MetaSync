@@ -170,7 +170,29 @@ class FakeQuery {
     return this;
   }
   limit(n: number) {
-    return Promise.resolve(this.rows().slice(0, n));
+    // A paged thenable: awaiting it resolves the first n rows
+    // (bypassing run(), exactly as before — the exchange's portal
+    // lookup relies on never consuming the sync's read hooks), and
+    // .offset(m) resolves rows[m, m+n) for SQL LIMIT/OFFSET chains
+    // like the catalog search page query.
+    const self = this;
+    return {
+      offset(m: number) {
+        return Promise.resolve(self.rows().slice(m, m + n));
+      },
+      then(
+        onFulfilled?: (value: unknown[]) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) {
+        return Promise.resolve(self.rows().slice(0, n)).then(
+          onFulfilled,
+          onRejected,
+        );
+      },
+    };
+  }
+  offset(n: number) {
+    return Promise.resolve(this.rows().slice(n));
   }
   then(
     onFulfilled?: (value: unknown[]) => unknown,
@@ -287,6 +309,19 @@ class FakeQuery {
           exact.every((p) => p === r.publisherKeyId || p === r.entryKey),
         );
       }
+      // The catalog count query (select({total: count()})): answer
+      // with the number of matching rows, before any pagination.
+      if (this.selection && "total" in this.selection) {
+        return [{ total: rows.length } as unknown as Record<string, unknown>];
+      }
+      // Search orders by updated_at DESC, id DESC (the M5 tiebreak);
+      // the fake applies that ordering for every catalog read, which
+      // is harmless for the exact publisher lookup (at most one row).
+      rows.sort(
+        (a, b) =>
+          b.updatedAt.getTime() - a.updatedAt.getTime() ||
+          (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
       return rows;
     }
     if (this.table === revocationStateTable) {

@@ -59,7 +59,7 @@
  * Signals are keyed by MusicBrainz IDs only. SoulID is NOT used by SIN.
  */
 import { randomUUID, timingSafeEqual, type KeyObject } from "node:crypto";
-import { and, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, max, notInArray, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, max, notInArray, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { getDb, type SinDb } from "./db.ts";
 import {
@@ -79,6 +79,7 @@ import {
   issueAccessToken,
   LAST_USED_TOUCH_INTERVAL_MS,
   loadPoolTokenPrivateKey,
+  MAX_CATALOG_BODY_BYTES,
   MAX_PLAYLISTS_BODY_BYTES,
   MAX_REPORT_BODY_BYTES,
   META_ISSUER_ID,
@@ -2130,9 +2131,14 @@ app.post("/v1/playlists", async (c) => {
 /* Public playlist catalog (playlist sharing phase 3)                  */
 /*                                                                     */
 /* Publishers own their entries outright: the publisher identity is    */
-/* taken from the authenticated credential, never from the body, and   */
-/* every read/write below is scoped to it. The shared env key is       */
-/* refused on the write routes — every holder of it shares ONE         */
+/* the authenticated KEY alone (a portal key id, or the constant       */
+/* "admin"), taken from the credential, never from the body, and       */
+/* every write below is scoped to that key id only. The publisher      */
+/* node id is a stored/display fingerprint, NOT part of the write      */
+/* predicates: a portal key rebound to a new node can still update     */
+/* or delete the entries it published under the old node id, and two   */
+/* admin-token nodes share the one "admin" publisher. The shared env   */
+/* key is refused on the write routes — every holder of it shares ONE  */
 /* identity, so its entries could not be owner-bound (any holder       */
 /* could overwrite or delete any other's). It may still search.        */
 /* ------------------------------------------------------------------ */
@@ -2185,9 +2191,11 @@ interface CatalogPublisher {
 /**
  * The publisher identity for a catalog write, or null when the
  * credential kind may not publish (the shared env key — see the
- * section comment). Portal: the key id + its bound node id. Admin:
- * key id "admin"; the node id is the token's node claim, or "admin"
- * itself for the legacy direct key, which carries no node identity.
+ * section comment). Identity is the KEY alone: publisherKeyId is
+ * the only write predicate. publisherNodeId is stored for display
+ * (its 12-char fingerprint) only — Portal: the key's currently
+ * bound node id; Admin: the token's node claim, or "admin" itself
+ * for the legacy direct key, which carries no node identity.
  */
 function catalogPublisher(auth: KeyAuth): CatalogPublisher | null {
   if (auth.kind === "shared") return null;
@@ -2201,11 +2209,17 @@ function catalogPublisher(auth: KeyAuth): CatalogPublisher | null {
 }
 
 /**
- * Insert or update one catalog entry for `publisher`. The upsert
- * target is (publisher_key_id, entry_key), so a publisher can only
- * ever touch its own row. search_text and track_count are recomputed
- * here from the validated entry; published_at is set on insert and
- * preserved on update. Exported for tests, like publishPlaylists.
+ * Insert or update one catalog entry for `publisher`, as a single
+ * atomic upsert on (publisher_key_id, entry_key) — no
+ * select-then-insert window in which a concurrent first publish
+ * could hit the unique index and 500. A publisher can only ever
+ * touch its own row: publisher identity is the key id alone (see
+ * catalogPublisher). search_text and track_count are recomputed
+ * here from the validated entry; the conflict update deliberately
+ * omits id and published_at, so both survive an update. `created`
+ * is read back from the returned row: on insert published_at and
+ * updated_at are both `now`; on update published_at is the
+ * original, older stamp. Exported for tests, like publishPlaylists.
  */
 export async function publishCatalogEntry(
   db: SinDb,
@@ -2231,44 +2245,25 @@ export async function publishCatalogEntry(
     shareUrl: input.share_url,
     updatedAt: now,
   };
-  const existingRows = await db
-    .select()
-    .from(catalogPlaylists)
-    .where(
-      and(
-        eq(catalogPlaylists.publisherKeyId, publisher.publisherKeyId),
-        eq(catalogPlaylists.entryKey, input.entry_key),
-      ),
-    );
-  const existing = existingRows[0];
-  if (existing) {
-    await db
-      .insert(catalogPlaylists)
-      .values({
-        id: existing.id,
-        publisherKeyId: publisher.publisherKeyId,
-        entryKey: input.entry_key,
-        publishedAt: existing.publishedAt,
-        ...fields,
-      })
-      .onConflictDoUpdate({
-        target: [catalogPlaylists.publisherKeyId, catalogPlaylists.entryKey],
-        set: fields,
-      });
-    return {
-      entry: catalogPublicEntry({ ...existing, ...fields }),
-      created: false,
-    };
-  }
-  const row: CatalogRow = {
-    id: randomUUID(),
-    publisherKeyId: publisher.publisherKeyId,
-    entryKey: input.entry_key,
-    publishedAt: now,
-    ...fields,
+  const returned = await db
+    .insert(catalogPlaylists)
+    .values({
+      id: randomUUID(),
+      publisherKeyId: publisher.publisherKeyId,
+      entryKey: input.entry_key,
+      publishedAt: now,
+      ...fields,
+    })
+    .onConflictDoUpdate({
+      target: [catalogPlaylists.publisherKeyId, catalogPlaylists.entryKey],
+      set: fields,
+    })
+    .returning();
+  const row = returned[0] as CatalogRow;
+  return {
+    entry: catalogPublicEntry(row),
+    created: row.publishedAt.getTime() === row.updatedAt.getTime(),
   };
-  await db.insert(catalogPlaylists).values(row);
-  return { entry: catalogPublicEntry(row), created: true };
 }
 
 /** Delete the publisher's own entry; false when no such row exists
@@ -2296,8 +2291,12 @@ export async function unpublishCatalogEntry(
  * `q`, case-insensitively, freshest first. Stale rows (not refreshed
  * within CATALOG_STALE_DAYS) are excluded. The ILIKE pattern escapes
  * %, _ and backslash in `q`, so a query is always a literal substring,
- * never a pattern. `total` counts every matching fresh row; the page
- * is sliced from the ordered matches. Exported for tests.
+ * never a pattern. Pagination happens in SQL (LIMIT/OFFSET on the
+ * page query, a separate COUNT for `total`) — matching rows' full
+ * track lists are never loaded just to slice a page in memory.
+ * Ordering is updated_at DESC with id DESC as the tiebreak, so rows
+ * sharing a timestamp still page deterministically. Exported for
+ * tests.
  */
 export async function searchCatalog(
   db: SinDb,
@@ -2308,26 +2307,29 @@ export async function searchCatalog(
 ): Promise<{ results: CatalogPublicEntry[]; total: number }> {
   const cutoff = new Date(now.getTime() - CATALOG_STALE_DAYS * 86_400_000);
   const pattern = `%${q.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%`;
+  const where = and(
+    or(
+      ilike(catalogPlaylists.name, pattern),
+      ilike(catalogPlaylists.ownerName, pattern),
+      ilike(catalogPlaylists.searchText, pattern),
+    ),
+    gt(catalogPlaylists.updatedAt, cutoff),
+  );
+  const countRows = await db
+    .select({ total: count() })
+    .from(catalogPlaylists)
+    .where(where);
+  const total = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
   const rows = await db
     .select()
     .from(catalogPlaylists)
-    .where(
-      and(
-        or(
-          ilike(catalogPlaylists.name, pattern),
-          ilike(catalogPlaylists.ownerName, pattern),
-          ilike(catalogPlaylists.searchText, pattern),
-        ),
-        gt(catalogPlaylists.updatedAt, cutoff),
-      ),
-    )
-    .orderBy(desc(catalogPlaylists.updatedAt));
-  const sorted = [...rows].sort(
-    (a, b) => b.updatedAt.getTime() - a.updatedAt.getTime(),
-  );
+    .where(where)
+    .orderBy(desc(catalogPlaylists.updatedAt), desc(catalogPlaylists.id))
+    .limit(limit)
+    .offset(offset);
   return {
-    results: sorted.slice(offset, offset + limit).map(catalogPublicEntry),
-    total: sorted.length,
+    results: (rows as CatalogRow[]).map(catalogPublicEntry),
+    total,
   };
 }
 
@@ -2370,6 +2372,12 @@ app.put("/v1/catalog/playlists/:entryKey", async (c) => {
     return c.json({ error: "rate_limited" }, 429);
   }
   const bodyText = tokenBodyText ?? (await c.req.text());
+  if (new TextEncoder().encode(bodyText).byteLength > MAX_CATALOG_BODY_BYTES) {
+    return c.json(
+      { error: "payload_too_large", maxBytes: MAX_CATALOG_BODY_BYTES },
+      413,
+    );
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);

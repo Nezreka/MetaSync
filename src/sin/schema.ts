@@ -276,8 +276,10 @@ export const canonicalPlaylists = pgTable(
  * backs it. Unlike SIN's signal tables this is deliberate PUBLIC data
  * (the publisher chose to share the playlist); the publisher's user
  * identity is still never stored — publisher_key_id is a portal KEY
- * id, and publisher_node_id only its bound node id, of which search
- * results expose just a 12-char fingerprint. `search_text` is built
+ * id, and publisher_node_id a stored/display field only (the node
+ * id at publish time; NOT part of any write predicate — publisher
+ * identity is the key id alone), of which search results expose
+ * just a 12-char fingerprint. `search_text` is built
  * server-side (logic.catalogSearchText) from the validated entry.
  * `track_count` is likewise derived server-side from tracks.length.
  */
@@ -287,8 +289,9 @@ export const catalogPlaylists = pgTable(
     id: text("id").primaryKey(),
     /** Portal key id of the publisher, or "admin" for the env admin key. */
     publisherKeyId: text("publisher_key_id").notNull(),
-    /** The publisher's bound node id (portal token), the token's node
-     *  id (admin token), or "admin" for the legacy admin key. */
+    /** Display only: the publisher's node id at publish time (portal
+     *  token's bound node, admin token's node claim, or "admin" for
+     *  the legacy admin key). Never a write predicate. */
     publisherNodeId: text("publisher_node_id").notNull(),
     entryKey: text("entry_key").notNull(),
     name: text("name").notNull(),

@@ -17,6 +17,7 @@ import {
 import { describe, test } from "node:test";
 import {
   catalogSearchText,
+  MAX_CATALOG_BODY_BYTES,
   MAX_CATALOG_TRACKS,
   portalKeyHash,
   validateCatalogPublish,
@@ -287,6 +288,45 @@ describe("catalog publish validation", () => {
     assert.equal(validateCatalogPublish({ ...entry(), mode: "copy" }).ok, false);
   });
 
+  test("rejects whitespace-only entry_key, name, owner_name, and track title/artist", () => {
+    assert.equal(validateCatalogPublish({ ...entry(), entry_key: "   " }).ok, false);
+    assert.equal(validateCatalogPublish({ ...entry(), name: "  " }).ok, false);
+    assert.equal(validateCatalogPublish({ ...entry(), owner_name: "\t " }).ok, false);
+    assert.equal(
+      validateCatalogPublish({
+        ...entry(),
+        tracks: [{ title: "   ", artist: "A" }],
+      }).ok,
+      false,
+    );
+    assert.equal(
+      validateCatalogPublish({
+        ...entry(),
+        tracks: [{ title: "T", artist: " " }],
+      }).ok,
+      false,
+    );
+  });
+
+  test("rejects entry_key with a slash, whitespace, or other bad charset", () => {
+    for (const bad of ["a/b", "a b", "a\tb", "a?b", "a#b", "", "éclair", "x".repeat(129)]) {
+      assert.equal(
+        validateCatalogPublish({ ...entry(), entry_key: bad }).ok,
+        false,
+        `entry_key ${JSON.stringify(bad)} should be rejected`,
+      );
+    }
+    // SoulSync's sha256 hex keys and plain slugs are compatible.
+    assert.equal(
+      validateCatalogPublish({ ...entry(), entry_key: "a".repeat(64) }).ok,
+      true,
+    );
+    assert.equal(
+      validateCatalogPublish({ ...entry(), entry_key: "my.list_1-x" }).ok,
+      true,
+    );
+  });
+
   test("catalogSearchText covers name, owner, server, and track fields, lowercased", () => {
     const text = catalogSearchText({
       name: "Road Trip Anthems",
@@ -530,6 +570,127 @@ describe("catalog routes (fake db, portal tokens)", () => {
     assert.equal(republished.status, 200);
     const fresh = await tokenCall(app, token, nodeA, "GET", path);
     assert.equal(((await fresh.json()) as { total: number }).total, 1);
+  });
+
+  test("an oversized catalog body is refused 413 before parsing", async () => {
+    const { app } = await setup();
+    const big = "x".repeat(MAX_CATALOG_BODY_BYTES + 1);
+    const res = await app.request("/v1/catalog/playlists/road-trip", {
+      method: "PUT",
+      headers: { "x-sin-key": ADMIN_KEY },
+      body: big,
+    });
+    assert.equal(res.status, 413);
+    assert.deepEqual(await res.json(), {
+      error: "payload_too_large",
+      maxBytes: MAX_CATALOG_BODY_BYTES,
+    });
+  });
+
+  test("a portal key rebound to a new node still updates and deletes its entries (key-only identity)", async () => {
+    const { app, fake, nodeA } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const created = await tokenCall(app, tokenA, nodeA, "PUT",
+      "/v1/catalog/playlists/road-trip", JSON.stringify(entry()));
+    assert.equal(created.status, 201);
+    const createdBody = (await created.json()) as PublicEntry;
+
+    // Rebind key-a to a brand-new node (portal approval of a new
+    // install): the publisher node id on file changes, the KEY does
+    // not — and the key alone is the publisher identity.
+    const nodeC = makeNode();
+    const row = fake.portalRows.find((r) => r.id === "key-a")!;
+    row.boundNodeId = nodeC.nodeId;
+    row.boundNodePublicKey = nodeC.publicB64;
+    const tokenC = await exchangeForToken(app, RAW_A, nodeC);
+
+    const updated = await tokenCall(app, tokenC, nodeC, "PUT",
+      "/v1/catalog/playlists/road-trip",
+      JSON.stringify(entry({ name: "Rebound Update" })));
+    assert.equal(updated.status, 200);
+    const updatedBody = (await updated.json()) as PublicEntry;
+    assert.equal(updatedBody.id, createdBody.id);
+    assert.equal(fake.catalogRows.length, 1);
+
+    const removed = await tokenCall(app, tokenC, nodeC, "DELETE",
+      "/v1/catalog/playlists/road-trip");
+    assert.equal(removed.status, 200);
+    assert.equal(fake.catalogRows.length, 0);
+  });
+
+  test("two admin-token nodes share the single admin publisher (documented behavior)", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, ADMIN_KEY, nodeA);
+    const tokenB = await exchangeForToken(app, ADMIN_KEY, nodeB);
+
+    const created = await tokenCall(app, tokenA, nodeA, "PUT",
+      "/v1/catalog/playlists/road-trip", JSON.stringify(entry()));
+    assert.equal(created.status, 201);
+    const createdBody = (await created.json()) as PublicEntry;
+    assert.equal(fake.catalogRows[0]?.publisherKeyId, "admin");
+
+    // Node B, holding a different admin token, updates the SAME row:
+    // both tokens are the one "admin" publisher identity.
+    const updated = await tokenCall(app, tokenB, nodeB, "PUT",
+      "/v1/catalog/playlists/road-trip",
+      JSON.stringify(entry({ name: "Other Admin Node Update" })));
+    assert.equal(updated.status, 200);
+    assert.equal(((await updated.json()) as PublicEntry).id, createdBody.id);
+    assert.equal(fake.catalogRows.length, 1);
+
+    const removed = await tokenCall(app, tokenB, nodeB, "DELETE",
+      "/v1/catalog/playlists/road-trip");
+    assert.equal(removed.status, 200);
+    assert.equal(fake.catalogRows.length, 0);
+  });
+
+  test("search treats % and _ in the query literally, not as wildcards", async () => {
+    const { app, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/pct",
+      JSON.stringify(entry({
+        entry_key: "pct", name: "100% Real", tracks: [{ title: "a_b song", artist: "A" }],
+      })));
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/plain",
+      JSON.stringify(entry({
+        entry_key: "plain", name: "100X Real", tracks: [{ title: "axb song", artist: "A" }],
+      })));
+    const searchAs = async (q: string) => {
+      const path = `/v1/catalog/search?q=${encodeURIComponent(q)}`;
+      const res = await tokenCall(app, token, nodeA, "GET", path);
+      assert.equal(res.status, 200);
+      return (await res.json()) as { results: PublicEntry[]; total: number };
+    };
+    // As a wildcard, % would also match "100X Real"; _ would match "axb".
+    const pct = await searchAs("100%");
+    assert.equal(pct.total, 1);
+    assert.equal(pct.results[0]?.entry_key, "pct");
+    const underscore = await searchAs("a_b");
+    assert.equal(underscore.total, 1);
+    assert.equal(underscore.results[0]?.entry_key, "pct");
+  });
+
+  test("search breaks updated_at ties by id desc, deterministically", async () => {
+    const { app, fake, nodeA } = await setup();
+    const token = await exchangeForToken(app, RAW_A, nodeA);
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/one",
+      JSON.stringify(entry({ entry_key: "one", name: "Tie One" })));
+    await tokenCall(app, token, nodeA, "PUT",
+      "/v1/catalog/playlists/two",
+      JSON.stringify(entry({ entry_key: "two", name: "Tie Two" })));
+    const stamp = new Date("2026-12-15T00:00:00Z");
+    for (const row of fake.catalogRows) row.updatedAt = stamp;
+    const expected = [...fake.catalogRows]
+      .sort((a, b) => (a.id < b.id ? 1 : -1))
+      .map((r) => r.id);
+    const res = await tokenCall(app, token, nodeA, "GET", "/v1/catalog/search?q=tie");
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { results: PublicEntry[]; total: number };
+    assert.equal(body.total, 2);
+    assert.deepEqual(body.results.map((r) => r.id), expected);
   });
 
   test("route-level validation rejects a smuggled field with details", async () => {

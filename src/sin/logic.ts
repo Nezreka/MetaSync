@@ -1053,6 +1053,19 @@ export const MAX_CATALOG_TRACK_MBID_CHARS = 64;
  *  duration from poisoning displays. */
 export const MAX_CATALOG_TRACK_DURATION_MS = 86_400_000;
 
+/** Hard cap on a single PUT /v1/catalog/playlists/:entryKey body, in
+ *  bytes. Sized to the real worst-case valid entry: 5000 tracks, each
+ *  with title/artist/album at the 512-char cap plus a 64-char mbid and
+ *  JSON punctuation/escaping, lands around 10-11 MB; 12 MB leaves
+ *  headroom while rejecting abuse/bloat, like the report (1 MB) and
+ *  playlists (8 MB) caps. */
+export const MAX_CATALOG_BODY_BYTES = 12 * 1024 * 1024;
+
+/** The entry_key charset: a publisher-chosen slug (SoulSync sends a
+ *  sha256 hex key). No slashes, whitespace, or anything else that
+ *  could blur the path segment the key also travels in. */
+export const CATALOG_ENTRY_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
 export type CatalogMode = "mirror" | "stream";
 
 export interface CatalogTrack {
@@ -1111,6 +1124,12 @@ function isShareUrl(value: unknown): value is string {
   return true;
 }
 
+/** A non-empty string that is not whitespace-only: a name or title
+ *  made of spaces is empty for every display purpose. */
+function isNonBlankString(value: unknown, maxChars: number): value is string {
+  return isNonEmptyString(value, maxChars) && value.trim().length > 0;
+}
+
 function validateCatalogTrack(
   raw: unknown,
   path: string,
@@ -1126,13 +1145,13 @@ function validateCatalogTrack(
     }
   }
   let ok = true;
-  if (!isNonEmptyString(raw.title, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+  if (!isNonBlankString(raw.title, MAX_CATALOG_TRACK_FIELD_CHARS)) {
     errors.push(
       `${path}.title must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
     );
     ok = false;
   }
-  if (!isNonEmptyString(raw.artist, MAX_CATALOG_TRACK_FIELD_CHARS)) {
+  if (!isNonBlankString(raw.artist, MAX_CATALOG_TRACK_FIELD_CHARS)) {
     errors.push(
       `${path}.artist must be a non-empty string of at most ${MAX_CATALOG_TRACK_FIELD_CHARS} chars`,
     );
@@ -1157,6 +1176,10 @@ function validateCatalogTrack(
       ok = false;
     }
   }
+  // mbid is an opaque publisher-supplied string (at most
+  // MAX_CATALOG_TRACK_MBID_CHARS chars), NOT a validated MusicBrainz
+  // ID: consumers must validate it themselves before treating it as
+  // an MBID (e.g. looking it up against MusicBrainz).
   if (raw.mbid !== undefined && !isNonEmptyString(raw.mbid, MAX_CATALOG_TRACK_MBID_CHARS)) {
     errors.push(
       `${path}.mbid must be a non-empty string of at most ${MAX_CATALOG_TRACK_MBID_CHARS} chars`,
@@ -1192,12 +1215,15 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
       errors.push(`unknown field: ${key}`);
     }
   }
-  if (!isNonEmptyString(input.entry_key, MAX_CATALOG_ENTRY_KEY_CHARS)) {
+  if (
+    !isNonBlankString(input.entry_key, MAX_CATALOG_ENTRY_KEY_CHARS) ||
+    !CATALOG_ENTRY_KEY_PATTERN.test(input.entry_key as string)
+  ) {
     errors.push(
-      `entry_key must be a non-empty string of at most ${MAX_CATALOG_ENTRY_KEY_CHARS} chars`,
+      `entry_key must match ${CATALOG_ENTRY_KEY_PATTERN} (letters, digits, dot, underscore, hyphen; at most ${MAX_CATALOG_ENTRY_KEY_CHARS} chars)`,
     );
   }
-  if (!isNonEmptyString(input.name, MAX_CATALOG_NAME_CHARS)) {
+  if (!isNonBlankString(input.name, MAX_CATALOG_NAME_CHARS)) {
     errors.push(
       `name must be a non-empty string of at most ${MAX_CATALOG_NAME_CHARS} chars`,
     );
@@ -1207,7 +1233,7 @@ export function validateCatalogPublish(input: unknown): CatalogValidationResult 
       `description must be a string of at most ${MAX_CATALOG_DESCRIPTION_CHARS} chars`,
     );
   }
-  if (!isNonEmptyString(input.owner_name, MAX_CATALOG_OWNER_NAME_CHARS)) {
+  if (!isNonBlankString(input.owner_name, MAX_CATALOG_OWNER_NAME_CHARS)) {
     errors.push(
       `owner_name must be a non-empty string of at most ${MAX_CATALOG_OWNER_NAME_CHARS} chars`,
     );
