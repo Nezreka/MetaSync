@@ -79,8 +79,8 @@ class FakePoolClient:
         self.unpublished.append(entry_key)
         return {"ok": True}
 
-    def search_catalog(self, q, limit, offset):
-        self.searches.append((q, limit, offset))
+    def search_catalog(self, q, limit, offset, genre="", tag=""):
+        self.searches.append((q, limit, offset, genre, tag))
         return {"results": list(self.results), "total": len(self.results)}
 
 
@@ -130,6 +130,35 @@ class TestLocalCatalogRoutes(CatalogCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["pools"], [{"pool": "sin", "ok": True, "error": None}])
         self.assertEqual(self.clients["sin"].published, [ENTRY])
+
+    def test_publish_forwards_genres_and_user_tags_untouched(self):
+        entry = {**ENTRY, "genres": ["Rock", "Indie"],
+                 "user_tags": ["night-drive", "sunset"]}
+        res = self.client.post("/local/catalog/publish", json=entry, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.clients["sin"].published, [entry])
+
+    def test_publish_cap_refusal_surfaces_the_exact_pool_error_code(self):
+        # All pools refuse with SIN's publish_cap_reached code: the
+        # local response error is that exact code string, not the
+        # human pool message or a status number.
+        self.clients["sin"].publish_error = PoolError(
+            "pool SIN catalog publish failed: HTTP 403 "
+            "{'error': 'publish_cap_reached', 'limit': 10, 'published': 10}",
+            status=403, code="publish_cap_reached")
+        res = self.client.post("/local/catalog/publish", json=ENTRY, headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        body = res.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "publish_cap_reached")
+
+    def test_search_forwards_genre_and_tag_to_every_pool(self):
+        res = self.client.get(
+            "/local/catalog/search?q=road&genre=Rock&tag=night-drive",
+            headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.clients["sin"].searches,
+                         [("road", 20, 0, "Rock", "night-drive")])
 
     def test_publish_without_entry_key_is_a_clear_400(self):
         res = self.client.post("/local/catalog/publish", json={"name": "x"},
@@ -214,8 +243,8 @@ class TestLocalCatalogSearchMerge(CatalogCase):
         # Pool order preserved; the duplicate share_url keeps the FIRST.
         self.assertEqual([r["entry_key"] for r in results], ["a", "b", "c"])
         self.assertEqual(results[0]["name"], "First")
-        self.assertEqual(self.clients["sin"].searches, [("road", 20, 0)])
-        self.assertEqual(self.clients["other"].searches, [("road", 20, 0)])
+        self.assertEqual(self.clients["sin"].searches, [("road", 20, 0, "", "")])
+        self.assertEqual(self.clients["other"].searches, [("road", 20, 0, "", "")])
 
     def test_search_dedupe_keeps_distinct_publishers_sharing_a_url(self):
         # Same share_url, different publisher fingerprints: two
@@ -231,6 +260,49 @@ class TestLocalCatalogSearchMerge(CatalogCase):
         self.assertEqual(res.status_code, 200)
         results = res.get_json()["results"]
         self.assertEqual([r["entry_key"] for r in results], ["a", "a-copy"])
+
+    def test_search_keeps_clean_genres_and_user_tags_normalized(self):
+        clean = {
+            **catalog_result("good", "https://example.com/share/9", "Good"),
+            "genres": [" Rock ", "Indie"],
+            "user_tags": [" Night-Drive ", "SUNSET"],
+        }
+        self.clients["sin"].results = [clean]
+        self.clients["other"].results = []
+        res = self.client.get("/local/catalog/search?q=road", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        (result,) = res.get_json()["results"]
+        self.assertEqual(result["genres"], ["Rock", "Indie"])
+        self.assertEqual(result["user_tags"], ["night-drive", "sunset"])
+
+    def test_search_drops_malformed_genres_and_user_tags_but_keeps_the_entry(self):
+        bad_genres = {
+            **catalog_result("g", "https://example.com/share/10", "G"),
+            "genres": ["a", "b", "c", "d"],  # over the 3-tag cap
+            "user_tags": ["fine"],
+        }
+        bad_tags = {
+            **catalog_result("t", "https://example.com/share/11", "T"),
+            "genres": ["rock"],
+            "user_tags": ["x" * 25],  # over the 24-char cap
+        }
+        not_a_list = {
+            **catalog_result("n", "https://example.com/share/12", "N"),
+            "genres": "rock",
+            "user_tags": [7],
+        }
+        self.clients["sin"].results = [bad_genres, bad_tags, not_a_list]
+        self.clients["other"].results = []
+        res = self.client.get("/local/catalog/search?q=road", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        results = {r["entry_key"]: r for r in res.get_json()["results"]}
+        self.assertEqual(sorted(results), ["g", "n", "t"])
+        self.assertNotIn("genres", results["g"])
+        self.assertEqual(results["g"]["user_tags"], ["fine"])
+        self.assertEqual(results["t"]["genres"], ["rock"])
+        self.assertNotIn("user_tags", results["t"])
+        self.assertNotIn("genres", results["n"])
+        self.assertNotIn("user_tags", results["n"])
 
     def test_search_drops_invalid_items_from_pools(self):
         valid = catalog_result("good", "https://example.com/share/9", "Good")
@@ -344,6 +416,34 @@ class TestPoolClientCatalog(unittest.TestCase):
         self.assertIn("q=road+trip", url)
         self.assertIn("limit=5", url)
         self.assertIn("offset=2", url)
+        self.assertNotIn("genre=", url)
+        self.assertNotIn("tag=", url)
+
+    def test_search_forwards_genre_and_tag_query_params(self):
+        body = {"results": [], "total": 0, "limit": 20, "offset": 0}
+        session = StubSession({("GET", "/v1/catalog/search"): (200, body)})
+        client = self._client(session)
+        client.search_catalog("road", genre="Rock", tag="night-drive")
+        _method, url, _data, _headers = session.calls[0]
+        self.assertIn("genre=Rock", url)
+        self.assertIn("tag=night-drive", url)
+
+    def test_publish_forwards_genres_and_user_tags_untouched(self):
+        entry = {**ENTRY, "genres": ["Rock"], "user_tags": ["night-drive"]}
+        session = StubSession({("PUT", "/v1/catalog/playlists/"): (201, {"entry_key": "road-trip"})})
+        client = self._client(session)
+        client.publish_catalog_entry(entry)
+        _method, _url, data, _headers = session.calls[0]
+        self.assertEqual(json.loads(data), entry)
+
+    def test_publish_cap_refusal_raises_pool_error_with_the_sin_code(self):
+        body = {"error": "publish_cap_reached", "limit": 10, "published": 10}
+        session = StubSession({("PUT", "/v1/catalog/playlists/"): (403, body)})
+        client = self._client(session)
+        with self.assertRaises(PoolError) as ctx:
+            client.publish_catalog_entry(ENTRY)
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, "publish_cap_reached")
 
     def test_search_sends_the_pool_key_for_legacy_pools(self):
         # Regression: search used auth=False, so a legacy pool (no
