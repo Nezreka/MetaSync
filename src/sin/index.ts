@@ -27,6 +27,16 @@
  *   POST /v1/playlists          X-SIN-Key: admin key ONLY — publish the
  *                               week's canonical playlist definitions
  *                               (or an admin-scope access token)
+ *   PUT  /v1/catalog/playlists/:entryKey
+ *                               catalog:publish — publish or update the
+ *                               caller's OWN public playlist catalog
+ *                               entry (portal token, or the admin key);
+ *                               the shared env key is refused (403)
+ *   DELETE /v1/catalog/playlists/:entryKey
+ *                               catalog:publish — remove the caller's
+ *                               own entry; 404 when it is not theirs
+ *   GET  /v1/catalog/search     catalog:read — search/browse the public
+ *                               catalog (any authenticated kind)
  *   GET  /v1/admin/status       X-SIN-Key: admin key ONLY — report counts
  *                               and chart keys for the daily compose job
  *
@@ -48,8 +58,8 @@
  *
  * Signals are keyed by MusicBrainz IDs only. SoulID is NOT used by SIN.
  */
-import { timingSafeEqual, type KeyObject } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, max, notInArray, or, sql } from "drizzle-orm";
+import { randomUUID, timingSafeEqual, type KeyObject } from "node:crypto";
+import { and, count, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, max, notInArray, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { getDb, type SinDb } from "./db.ts";
 import {
@@ -57,6 +67,9 @@ import {
   aggregateRawReports,
   base64UrlEncode,
   buildBindingAttestation,
+  catalogSearchText,
+  CATALOG_PUBLISH_LIMIT,
+  CATALOG_STALE_DAYS,
   computeBreakouts,
   computeMostWanted,
   computeTrending,
@@ -67,6 +80,7 @@ import {
   issueAccessToken,
   LAST_USED_TOUCH_INTERVAL_MS,
   loadPoolTokenPrivateKey,
+  MAX_CATALOG_BODY_BYTES,
   MAX_PLAYLISTS_BODY_BYTES,
   MAX_REPORT_BODY_BYTES,
   META_ISSUER_ID,
@@ -85,6 +99,7 @@ import {
   sha256Hex,
   signRevocationList,
   USER_TOKEN_SCOPES,
+  validateCatalogPublish,
   validatePlaylistsPublish,
   validateReport,
   verifyAccessToken,
@@ -93,6 +108,7 @@ import {
   type AggregateRow,
   type BindingAttestation,
   type CanonicalPlaylist,
+  type CatalogPublishInput,
   type PlaylistKey,
   type PlaylistsPublishInput,
   type ReportInput,
@@ -102,6 +118,7 @@ import {
   aggregateCounts,
   aggregates,
   canonicalPlaylists,
+  catalogPlaylists,
   indexPublications,
   mbResolutions,
   metaRevocationState,
@@ -482,14 +499,16 @@ export async function buildRevocationList(
  *  pool-signed access token + node signature rather than a raw key, and
  *  `scopes` (token door only) is what the route checks. */
 export type KeyAuth =
-  | { kind: "admin"; bucket: string; viaToken?: boolean; scopes?: string[] }
-  | { kind: "shared"; bucket: string; viaToken?: boolean; scopes?: string[] }
+  | { kind: "admin"; bucket: string; viaToken?: boolean; scopes?: string[]; nodeId?: string }
+  | { kind: "shared"; bucket: string; viaToken?: boolean; scopes?: string[]; nodeId?: string }
   | {
       kind: "portal";
       bucket: string;
       portal: PortalKeyRow;
       viaToken?: boolean;
       scopes?: string[];
+      /** The token's node_id claim (token door only). */
+      nodeId?: string;
     };
 
 /**
@@ -744,12 +763,14 @@ export async function authenticateToken(
                 bucket: "env:admin",
                 viaToken: true,
                 scopes: claims.scopes,
+                nodeId: claims.node_id,
               }
             : {
                 kind: "shared",
                 bucket: "env:shared",
                 viaToken: true,
                 scopes: claims.scopes,
+                nodeId: claims.node_id,
               },
       };
     }
@@ -794,6 +815,7 @@ export async function authenticateToken(
         portal: row,
         viaToken: true,
         scopes: claims.scopes,
+        nodeId: claims.node_id,
       },
     };
   } catch {
@@ -2179,6 +2201,479 @@ app.post("/v1/playlists", async (c) => {
 
   const stored = await publishPlaylists(found.db, validation.value);
   return c.json(stored, 201);
+});
+
+/* ------------------------------------------------------------------ */
+/* Public playlist catalog (playlist sharing phase 3)                  */
+/*                                                                     */
+/* Publishers own their entries outright: the publisher identity is    */
+/* the authenticated KEY alone (a portal key id, or the constant       */
+/* "admin"), taken from the credential, never from the body, and       */
+/* every write below is scoped to that key id only. The publisher      */
+/* node id is a stored/display fingerprint, NOT part of the write      */
+/* predicates: a portal key rebound to a new node can still update     */
+/* or delete the entries it published under the old node id, and two   */
+/* admin-token nodes share the one "admin" publisher. The shared env   */
+/* key is refused on the write routes — every holder of it shares ONE  */
+/* identity, so its entries could not be owner-bound (any holder       */
+/* could overwrite or delete any other's). It may still search.        */
+/* ------------------------------------------------------------------ */
+
+type CatalogRow = typeof catalogPlaylists.$inferSelect;
+
+/** The public shape of one catalog entry, as served by publish and
+ *  search. The publisher's node id appears only as a 12-char
+ *  fingerprint, the same display convention as node fingerprints
+ *  elsewhere; the publisher key id never appears at all. */
+export interface CatalogPublicEntry {
+  id: string;
+  entry_key: string;
+  publisher_fingerprint: string;
+  name: string;
+  description: string;
+  owner_name: string;
+  server_name: string;
+  mode: string;
+  genres: string[];
+  user_tags: string[];
+  track_count: number;
+  tracks: CatalogRow["tracks"];
+  share_url: string;
+  published_at: string;
+  updated_at: string;
+}
+
+function catalogPublicEntry(row: CatalogRow): CatalogPublicEntry {
+  return {
+    id: row.id,
+    entry_key: row.entryKey,
+    publisher_fingerprint: row.publisherNodeId.slice(0, 12),
+    name: row.name,
+    description: row.description,
+    owner_name: row.ownerName,
+    server_name: row.serverName,
+    mode: row.mode,
+    genres: row.genres ?? [],
+    user_tags: row.userTags ?? [],
+    track_count: row.trackCount,
+    tracks: row.tracks,
+    share_url: row.shareUrl,
+    published_at: row.publishedAt.toISOString(),
+    updated_at: row.updatedAt.toISOString(),
+  };
+}
+
+interface CatalogPublisher {
+  publisherKeyId: string;
+  publisherNodeId: string;
+}
+
+/**
+ * The publisher identity for a catalog write, or null when the
+ * credential kind may not publish (the shared env key — see the
+ * section comment). Identity is the KEY alone: publisherKeyId is
+ * the only write predicate. publisherNodeId is stored for display
+ * (its 12-char fingerprint) only — Portal: the key's currently
+ * bound node id; Admin: the token's node claim, or "admin" itself
+ * for the legacy direct key, which carries no node identity.
+ */
+function catalogPublisher(auth: KeyAuth): CatalogPublisher | null {
+  if (auth.kind === "shared") return null;
+  if (auth.kind === "portal") {
+    return {
+      publisherKeyId: auth.portal.id,
+      publisherNodeId: auth.portal.boundNodeId ?? auth.nodeId ?? "",
+    };
+  }
+  return { publisherKeyId: "admin", publisherNodeId: auth.nodeId ?? "admin" };
+}
+
+/**
+ * Publish-cap state for one publisher: whether `entryKey` is already
+ * one of the publisher's own entries (an update — always allowed),
+ * and how many entries the publisher currently holds. The cap is per
+ * publisher_key_id — the same identity that owns entries (a portal
+ * key id, or "admin") — counted with a plain COUNT over that
+ * publisher's rows, so a DELETE frees a slot naturally.
+ */
+export async function catalogPublishCapState(
+  db: SinDb,
+  publisherKeyId: string,
+  entryKey: string,
+): Promise<{ exists: boolean; published: number }> {
+  const existing = await db
+    .select({ id: catalogPlaylists.id })
+    .from(catalogPlaylists)
+    .where(
+      and(
+        eq(catalogPlaylists.publisherKeyId, publisherKeyId),
+        eq(catalogPlaylists.entryKey, entryKey),
+      ),
+    )
+    .limit(1);
+  if (existing.length > 0) return { exists: true, published: 0 };
+  const countRows = await db
+    .select({ total: count() })
+    .from(catalogPlaylists)
+    .where(eq(catalogPlaylists.publisherKeyId, publisherKeyId));
+  return {
+    exists: false,
+    published: Number(
+      (countRows[0] as { total: number } | undefined)?.total ?? 0,
+    ),
+  };
+}
+
+/**
+ * Insert or update one catalog entry for `publisher`, as a single
+ * atomic upsert on (publisher_key_id, entry_key) — no
+ * select-then-insert window in which a concurrent first publish
+ * could hit the unique index and 500. A publisher can only ever
+ * touch its own row: publisher identity is the key id alone (see
+ * catalogPublisher). search_text and track_count are recomputed
+ * here from the validated entry; the conflict update deliberately
+ * omits id and published_at, so both survive an update. `created`
+ * is read back from the returned row: on insert published_at and
+ * updated_at are both `now`; on update published_at is the
+ * original, older stamp. Exported for tests, like publishPlaylists.
+ */
+export async function publishCatalogEntry(
+  db: SinDb,
+  publisher: CatalogPublisher,
+  input: CatalogPublishInput,
+  now: Date = new Date(),
+): Promise<{ entry: CatalogPublicEntry; created: boolean }> {
+  const fields = {
+    publisherNodeId: publisher.publisherNodeId,
+    name: input.name,
+    description: input.description,
+    ownerName: input.owner_name,
+    serverName: input.server_name,
+    mode: input.mode,
+    genres: input.genres,
+    userTags: input.user_tags,
+    trackCount: input.tracks.length,
+    tracks: input.tracks,
+    searchText: catalogSearchText({
+      name: input.name,
+      owner_name: input.owner_name,
+      server_name: input.server_name,
+      genres: input.genres,
+      user_tags: input.user_tags,
+      tracks: input.tracks,
+    }),
+    shareUrl: input.share_url,
+    updatedAt: now,
+  };
+  const returned = await db
+    .insert(catalogPlaylists)
+    .values({
+      id: randomUUID(),
+      publisherKeyId: publisher.publisherKeyId,
+      entryKey: input.entry_key,
+      publishedAt: now,
+      ...fields,
+    })
+    .onConflictDoUpdate({
+      target: [catalogPlaylists.publisherKeyId, catalogPlaylists.entryKey],
+      set: fields,
+    })
+    .returning();
+  const row = returned[0] as CatalogRow;
+  return {
+    entry: catalogPublicEntry(row),
+    created: row.publishedAt.getTime() === row.updatedAt.getTime(),
+  };
+}
+
+export type CatalogPublishOutcome =
+  | { capped: true; published: number }
+  | { capped: false; entry: CatalogPublicEntry; created: boolean };
+
+/**
+ * Publish one entry under the per-publisher cap, atomically: the
+ * cap check (catalogPublishCapState) and the upsert
+ * (publishCatalogEntry) run inside ONE transaction serialized per
+ * publisher by pg_advisory_xact_lock(hashtext(publisherKeyId)) —
+ * the same advisory-lock pattern the revocation sync uses, with a
+ * per-publisher key so unrelated publishers never block each
+ * other. Without it, the check and the write were two separate
+ * unlocked operations: N concurrent first-publishes by a publisher
+ * sitting at limit−1 could ALL pass the check and overshoot the
+ * cap by N. The lock is transaction-scoped, so it releases on
+ * commit/rollback with no separate unlock step.
+ */
+export async function publishCatalogEntryWithinCap(
+  db: SinDb,
+  publisher: CatalogPublisher,
+  input: CatalogPublishInput,
+  now: Date = new Date(),
+): Promise<CatalogPublishOutcome> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`,
+    );
+    const txDb = tx as unknown as SinDb;
+    const cap = await catalogPublishCapState(
+      txDb,
+      publisher.publisherKeyId,
+      input.entry_key,
+    );
+    if (!cap.exists && cap.published >= CATALOG_PUBLISH_LIMIT) {
+      return { capped: true, published: cap.published };
+    }
+    const { entry, created } = await publishCatalogEntry(
+      txDb,
+      publisher,
+      input,
+      now,
+    );
+    return { capped: false, entry, created };
+  });
+}
+
+/** Delete the publisher's own entry; false when no such row exists
+ *  (never published, or owned by someone else — the same answer). */
+export async function unpublishCatalogEntry(
+  db: SinDb,
+  publisher: CatalogPublisher,
+  entryKey: string,
+): Promise<boolean> {
+  const deleted = await db
+    .delete(catalogPlaylists)
+    .where(
+      and(
+        eq(catalogPlaylists.publisherKeyId, publisher.publisherKeyId),
+        eq(catalogPlaylists.entryKey, entryKey),
+      ),
+    )
+    .returning({ id: catalogPlaylists.id });
+  return deleted.length > 0;
+}
+
+/**
+ * Search the catalog: rows whose name, owner_name, or server-built
+ * search_text (which covers every track's title/artist/album) contain
+ * `q`, case-insensitively, freshest first. Stale rows (not refreshed
+ * within CATALOG_STALE_DAYS) are excluded. The ILIKE pattern escapes
+ * %, _ and backslash in `q`, so a query is always a literal substring,
+ * never a pattern. Pagination happens in SQL (LIMIT/OFFSET on the
+ * page query, a separate COUNT for `total`) — matching rows' full
+ * track lists are never loaded just to slice a page in memory.
+ * Ordering is updated_at DESC with id DESC as the tiebreak, so rows
+ * sharing a timestamp still page deterministically. The optional
+ * `genre` / `tag` filters are case-insensitive exact matches against
+ * the entry's genres / user_tags respectively, and compose with `q`
+ * (all filters apply). Exported for tests.
+ */
+export async function searchCatalog(
+  db: SinDb,
+  q: string,
+  limit: number,
+  offset: number,
+  now: Date = new Date(),
+  genre: string = "",
+  tag: string = "",
+): Promise<{ results: CatalogPublicEntry[]; total: number }> {
+  const cutoff = new Date(now.getTime() - CATALOG_STALE_DAYS * 86_400_000);
+  const pattern = `%${q.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%`;
+  const conditions = [
+    or(
+      ilike(catalogPlaylists.name, pattern),
+      ilike(catalogPlaylists.ownerName, pattern),
+      ilike(catalogPlaylists.searchText, pattern),
+    ),
+    gt(catalogPlaylists.updatedAt, cutoff),
+  ];
+  // Genre filter: case-insensitive EXACT match against any of the
+  // entry's genre tags (never a substring, and genres only — user
+  // tags are matched by the separate `tag` filter below). Expressed
+  // as an EXISTS over the jsonb array so it composes with the q
+  // match, the stale cutoff, and the SQL count/pagination: `total`
+  // reflects the filter too.
+  const genreNeedle = genre.trim().slice(0, 40).toLowerCase();
+  if (genreNeedle) {
+    conditions.push(
+      sql`exists (select 1 from jsonb_array_elements_text(${catalogPlaylists.genres}) as genre_elem(tag_text) where lower(tag_text) = ${genreNeedle})`,
+    );
+  }
+  // Tag filter: the same exact-match shape over user_tags.
+  const tagNeedle = tag.trim().slice(0, 40).toLowerCase();
+  if (tagNeedle) {
+    conditions.push(
+      sql`exists (select 1 from jsonb_array_elements_text(${catalogPlaylists.userTags}) as usertag_elem(tag_text) where lower(tag_text) = ${tagNeedle})`,
+    );
+  }
+  const where = and(...conditions);
+  const countRows = await db
+    .select({ total: count() })
+    .from(catalogPlaylists)
+    .where(where);
+  const total = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
+  const rows = await db
+    .select()
+    .from(catalogPlaylists)
+    .where(where)
+    .orderBy(desc(catalogPlaylists.updatedAt), desc(catalogPlaylists.id))
+    .limit(limit)
+    .offset(offset);
+  return {
+    results: (rows as CatalogRow[]).map(catalogPublicEntry),
+    total,
+  };
+}
+
+/** Parse a pagination query param: absent or non-numeric → fallback,
+ *  otherwise clamped into [min, max]. */
+function clampQueryInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const n = raw === undefined ? NaN : Number.parseInt(raw, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+app.put("/v1/catalog/playlists/:entryKey", async (c) => {
+  // Auth first — before body parsing or any DB data work. The token
+  // door needs the raw body to verify the node signature over it, so
+  // for Bearer callers the text is read (not parsed) first, exactly
+  // as on POST /v1/report.
+  const authorization = c.req.header("authorization");
+  const tokenBodyText =
+    authorization && /^Bearer\b/i.test(authorization)
+      ? await c.req.text()
+      : null;
+  const gate = await authenticateDataRequest(
+    c.req.raw,
+    tokenBodyText ?? "",
+    "catalog:publish",
+    dbResolver,
+  );
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = catalogPublisher(auth);
+  if (!publisher) {
+    return c.json({ error: "shared_key_cannot_publish" }, 403);
+  }
+  if (!rateLimiter.allowCatalogPublish(auth.bucket, new Date())) {
+    return c.json({ error: "rate_limited" }, 429);
+  }
+  const bodyText = tokenBodyText ?? (await c.req.text());
+  if (new TextEncoder().encode(bodyText).byteLength > MAX_CATALOG_BODY_BYTES) {
+    return c.json(
+      { error: "payload_too_large", maxBytes: MAX_CATALOG_BODY_BYTES },
+      413,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  const validation = validateCatalogPublish(parsed);
+  if (!validation.ok) {
+    return c.json(
+      { error: "invalid_catalog_entry", details: validation.errors },
+      400,
+    );
+  }
+  // The entry key lives in BOTH the path and the body, and they must
+  // agree — a mismatch is a client bug, never a second entry.
+  if (validation.value.entry_key !== c.req.param("entryKey")) {
+    return c.json({ error: "entry_key_mismatch" }, 400);
+  }
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  // Per-publisher publish cap: a NEW entry is refused once the
+  // publisher already holds CATALOG_PUBLISH_LIMIT entries; updating
+  // an entry they already own is always allowed. The check and the
+  // write happen inside one per-publisher-locked transaction
+  // (publishCatalogEntryWithinCap), so concurrent first-publishes
+  // cannot race past the cap. The error code is part of the
+  // cross-repo contract — SoulSync turns it into user words on
+  // its side.
+  const outcome = await publishCatalogEntryWithinCap(
+    found.db,
+    publisher,
+    validation.value,
+  );
+  if (outcome.capped) {
+    return c.json(
+      {
+        error: "publish_cap_reached",
+        limit: CATALOG_PUBLISH_LIMIT,
+        published: outcome.published,
+      },
+      403,
+    );
+  }
+  return c.json(outcome.entry, outcome.created ? 201 : 200);
+});
+
+app.delete("/v1/catalog/playlists/:entryKey", async (c) => {
+  const authorization = c.req.header("authorization");
+  const tokenBodyText =
+    authorization && /^Bearer\b/i.test(authorization)
+      ? await c.req.text()
+      : null;
+  const gate = await authenticateDataRequest(
+    c.req.raw,
+    tokenBodyText ?? "",
+    "catalog:publish",
+    dbResolver,
+  );
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = catalogPublisher(auth);
+  if (!publisher) {
+    return c.json({ error: "shared_key_cannot_publish" }, 403);
+  }
+  if (!rateLimiter.allowCatalogPublish(auth.bucket, new Date())) {
+    return c.json({ error: "rate_limited" }, 429);
+  }
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const removed = await unpublishCatalogEntry(
+    found.db,
+    publisher,
+    c.req.param("entryKey")!,
+  );
+  if (!removed) return c.json({ error: "not_found" }, 404);
+  return c.json({ ok: true });
+});
+
+app.get("/v1/catalog/search", async (c) => {
+  // Any authenticated kind may search, the shared env key included:
+  // reading the public catalog needs no owner identity.
+  const gate = await authenticateDataRequest(
+    c.req.raw,
+    "",
+    "catalog:read",
+    dbResolver,
+  );
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  if (!rateLimiter.allowCatalogSearch(auth.bucket, new Date())) {
+    return c.json({ error: "rate_limited" }, 429);
+  }
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const limit = clampQueryInt(c.req.query("limit"), 20, 1, 50);
+  const offset = clampQueryInt(c.req.query("offset"), 0, 0, 1000);
+  const { results, total } = await searchCatalog(
+    found.db,
+    c.req.query("q") ?? "",
+    limit,
+    offset,
+    new Date(),
+    c.req.query("genre") ?? "",
+    c.req.query("tag") ?? "",
+  );
+  return c.json({ results, total, limit, offset });
 });
 
 // 404 for anything else so unknown routes never fall through silently.

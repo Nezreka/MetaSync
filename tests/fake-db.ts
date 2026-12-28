@@ -13,6 +13,11 @@
  * one place SQL text IS the meaning) and models it as an async mutex
  * released when the holding transaction() call ends — the same
  * serialization the production statement provides across isolates.
+ * The catalog publish cap takes the same statement (keyed by
+ * hashtext(publisherKeyId) in production); the fake's single mutex
+ * serializes ALL advisory locks regardless of key, which is
+ * strictly stronger than production's per-publisher keying and
+ * therefore faithful for the cap's no-overshoot invariant.
  * The mutex is faithful for interleavings driven through the fake's
  * await points; rollback is NOT modeled (a throwing transaction
  * leaves its writes in place — pre-existing limitation, and the
@@ -26,6 +31,7 @@ import {
   aggregateCounts as aggregateCountsTable,
   aggregates as aggregatesTable,
   canonicalPlaylists as playlistsTable,
+  catalogPlaylists as catalogTable,
   metaRevocationState as revocationStateTable,
   metaRevokedNodes as revokedNodesTable,
   metaSeenBindings as seenBindingsTable,
@@ -50,6 +56,24 @@ export function sqlParams(cond: unknown, out: unknown[] = []): unknown[] {
   }
   if (obj.constructor?.name === "SQL" && Array.isArray(obj.queryChunks)) {
     for (const c of obj.queryChunks) sqlParams(c, out);
+  }
+  return out;
+}
+
+/** Collect the BARE string values inside a drizzle SQL object's
+ *  queryChunks (recursively). Some operators in this drizzle version
+ *  (ilike) carry their value as a bare string chunk rather than a
+ *  Param, so sqlParams misses them; StringChunk text (the SQL
+ *  keywords between values) is an object, not a bare string, and is
+ *  not collected. */
+export function sqlRawStrings(cond: unknown, out: string[] = []): string[] {
+  if (!cond || typeof cond !== "object") return out;
+  const obj = cond as Record<string, unknown>;
+  if (obj.constructor?.name === "SQL" && Array.isArray(obj.queryChunks)) {
+    for (const c of obj.queryChunks) {
+      if (typeof c === "string") out.push(c);
+      else sqlRawStrings(c, out);
+    }
   }
   return out;
 }
@@ -111,6 +135,26 @@ export interface PlaylistRow {
   publishedAt: Date;
 }
 
+export interface CatalogRow {
+  id: string;
+  publisherKeyId: string;
+  publisherNodeId: string;
+  entryKey: string;
+  name: string;
+  description: string;
+  ownerName: string;
+  serverName: string;
+  mode: string;
+  genres: string[];
+  userTags: string[];
+  trackCount: number;
+  tracks: unknown[];
+  searchText: string;
+  shareUrl: string;
+  publishedAt: Date;
+  updatedAt: Date;
+}
+
 class FakeQuery {
   private cond: unknown = undefined;
   private fake: FakeSinDb;
@@ -133,7 +177,29 @@ class FakeQuery {
     return this;
   }
   limit(n: number) {
-    return Promise.resolve(this.rows().slice(0, n));
+    // A paged thenable: awaiting it resolves the first n rows
+    // (bypassing run(), exactly as before — the exchange's portal
+    // lookup relies on never consuming the sync's read hooks), and
+    // .offset(m) resolves rows[m, m+n) for SQL LIMIT/OFFSET chains
+    // like the catalog search page query.
+    const self = this;
+    return {
+      offset(m: number) {
+        return Promise.resolve(self.rows().slice(m, m + n));
+      },
+      then(
+        onFulfilled?: (value: unknown[]) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) {
+        return Promise.resolve(self.rows().slice(0, n)).then(
+          onFulfilled,
+          onRejected,
+        );
+      },
+    };
+  }
+  offset(n: number) {
+    return Promise.resolve(this.rows().slice(n));
   }
   then(
     onFulfilled?: (value: unknown[]) => unknown,
@@ -208,6 +274,87 @@ class FakeQuery {
     }
     if (this.table === playlistsTable) {
       return this.fake.playlistRows.map((r) => ({ ...r }));
+    }
+    if (this.table === catalogTable) {
+      // Two where shapes: the publisher lookup
+      // and(eq(publisherKeyId), eq(entryKey)) — exact string params,
+      // each must equal the row's publisher or entry key — and search:
+      // and(or(ilike(name), ilike(ownerName), ilike(searchText)),
+      // gt(updatedAt, cutoff)) plus a Date cutoff. NOTE: this drizzle
+      // version carries an ilike() value as a bare string chunk in the
+      // SQL object, not a Param, so sqlParams never sees it; the
+      // patterns are collected from the raw string chunks instead.
+      // ILIKE here is a literal substring match: the route escapes
+      // %, _ and backslash in q, and the fake un-escapes the pattern
+      // core the same way Postgres would.
+      let rows = this.fake.catalogRows.map((r) => ({ ...r }));
+      const params = sqlParams(this.cond);
+      const patterns = sqlRawStrings(this.cond).filter(
+        (p) => p.startsWith("%") && p.endsWith("%"),
+      );
+      const cutoff = params.find((p) => p instanceof Date) as Date | undefined;
+      if (patterns.length > 0) {
+        const needle = patterns[0]!
+          .slice(1, -1)
+          .replace(/\\(.)/g, "$1")
+          .toLowerCase();
+        rows = rows.filter(
+          (r) =>
+            r.name.toLowerCase().includes(needle) ||
+            r.ownerName.toLowerCase().includes(needle) ||
+            r.searchText.includes(needle),
+        );
+      }
+      if (cutoff) rows = rows.filter((r) => r.updatedAt > cutoff);
+      // The genre/tag filters are sql`exists (select 1 from
+      // jsonb_array_elements_text(genres|user_tags) as
+      // genre_elem|usertag_elem ... lower(...) = $needle)` conditions:
+      // the alias names survive in the SQL text chunks, and the
+      // needles ride as bare string chunks (like the ilike values —
+      // see sqlRawStrings) AFTER the three identical ilike patterns
+      // (name, owner_name, search_text), in condition order (genre
+      // first, then tag — the order searchCatalog pushes them).
+      // Emulated as a case-insensitive EXACT tag match.
+      const condText = sqlText(this.cond);
+      const hasJsonbFilter = condText.includes("jsonb_array_elements_text");
+      if (hasJsonbFilter) {
+        const kinds: ("genres" | "userTags")[] = [];
+        if (condText.includes("genre_elem")) kinds.push("genres");
+        if (condText.includes("usertag_elem")) kinds.push("userTags");
+        const needles = sqlRawStrings(this.cond).slice(3);
+        kinds.forEach((kind, i) => {
+          const needle = (needles[i] ?? "").toLowerCase();
+          rows = rows.filter((r) =>
+            (r[kind] ?? []).some((t) => t.toLowerCase() === needle),
+          );
+        });
+      }
+      const exact = hasJsonbFilter
+        ? []
+        : params.filter(
+            (p): p is string =>
+              typeof p === "string" &&
+              !(p.startsWith("%") && p.endsWith("%")),
+          );
+      if (exact.length > 0) {
+        rows = rows.filter((r) =>
+          exact.every((p) => p === r.publisherKeyId || p === r.entryKey),
+        );
+      }
+      // The catalog count query (select({total: count()})): answer
+      // with the number of matching rows, before any pagination.
+      if (this.selection && "total" in this.selection) {
+        return [{ total: rows.length } as unknown as Record<string, unknown>];
+      }
+      // Search orders by updated_at DESC, id DESC (the M5 tiebreak);
+      // the fake applies that ordering for every catalog read, which
+      // is harmless for the exact publisher lookup (at most one row).
+      rows.sort(
+        (a, b) =>
+          b.updatedAt.getTime() - a.updatedAt.getTime() ||
+          (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
+      return rows;
     }
     if (this.table === revocationStateTable) {
       // One-shot stale snapshot, when armed by a test: simulates a
@@ -340,6 +487,16 @@ class InsertQuery {
       else if (!existing) fake.playlistRows.push({ ...v });
       return [];
     }
+    if (this.table === catalogTable) {
+      // Upsert on (publisherKeyId, entryKey), like the playlists chain.
+      const v = rows[0] as unknown as CatalogRow;
+      const existing = fake.catalogRows.find(
+        (r) => r.publisherKeyId === v.publisherKeyId && r.entryKey === v.entryKey,
+      );
+      if (existing && this.updateSet) Object.assign(existing, this.updateSet);
+      else if (!existing) fake.catalogRows.push({ ...v });
+      return [{ ...(existing ?? v) }];
+    }
     if (this.table === revocationStateTable) {
       // Singleton row: insert only when absent (onConflictDoNothing).
       if (!fake.revocationState) {
@@ -399,6 +556,7 @@ export class FakeSinDb {
   populationRows: PopulationRow[] = [];
   aggregateRows: Record<string, unknown>[] = [];
   playlistRows: PlaylistRow[] = [];
+  catalogRows: CatalogRow[] = [];
   revocationState: RevocationStateRow | null = null;
   /** One-shot stale snapshots for meta_revocation_state reads:
    *  each queued entry is returned (instead of the live row) by the
@@ -589,6 +747,16 @@ export class FakeSinDb {
             const [week, ...keep] = sqlParams(cond) as string[];
             this.playlistRows = this.playlistRows.filter((r) => r.week !== week || keep.includes(r.key));
             return [];
+          }
+          if (table === catalogTable) {
+            // and(eq(publisherKeyId), eq(entryKey)): drop only the
+            // publisher's own row and report it as deleted.
+            const [publisherKeyId, entryKey] = sqlParams(cond) as string[];
+            const gone = this.catalogRows.filter(
+              (r) => r.publisherKeyId === publisherKeyId && r.entryKey === entryKey,
+            );
+            this.catalogRows = this.catalogRows.filter((r) => !gone.includes(r));
+            return gone.map((r) => ({ id: r.id }));
           }
           if (table === aggregateCountsTable) {
             const cutoff = param as string;
