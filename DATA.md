@@ -1636,16 +1636,31 @@ and a `friends_only` profile answers 404 to non-friends.
 place — track / artist / album titles, MusicBrainz IDs, duration,
 position, paused — with a **5-minute expiry**; expired rows are
 omitted from reads. It is a current-state cell, never a log: nothing
-appends to it and no history is kept anywhere. It is also gated
-twice. SoulSync and the node never transmit presence at all unless
-`show_now_playing` is true **and** someone can see it (the profile is
-`public`, or the profile has at least one accepted friend); and the
-server enforces its half — a presence PUT for a profile with
-`show_now_playing = false` is refused (`409 presence_disabled`) and
-any stale row deleted, and toggling the setting off deletes the row
-in the same transaction as the profile update. The node additionally
-debounces pushes to at most one per 5 s per profile (latest payload
-wins; no trailing flush — SoulSync heartbeats continuously).
+appends to it and no history is kept anywhere. It is also gated at
+every hop. SoulSync's hook never calls the node unless
+`show_now_playing` is true **and** someone can see it (the profile
+is `public`, or the profile has at least one accepted friend). The
+node enforces the same rule a second time, from the profile state
+it has itself seen: publishes carry `visibility` and
+`show_now_playing`, and every friends list it fetches carries the
+accepted-friend count. A non-public profile whose friend count the
+node does not know is asked after on demand; presence is held back
+when the count cannot be learned or is zero, a remembered payload
+whose gate has closed is dropped rather than sent, and when the
+gate closes on a profile whose presence the node already pushed,
+the node clears it once. (A node that has never seen a profile's
+publish — just after a restart, say — has nothing to gate on;
+SoulSync's gate and the server's refusal are the backstops until
+the first publish through that node re-arms its half.) The server
+enforces its own half regardless: a presence PUT for a profile
+with `show_now_playing = false` is refused (`409
+presence_disabled`) and any stale row deleted, and toggling the
+setting off deletes the row in the same transaction as the profile
+update. The node additionally debounces pushes to at most one per
+5 s per profile: inside the window the latest payload replaces the
+remembered one, and a trailing flush sends that payload when the
+window closes, so a final update is not lost when the heartbeats
+stop.
 
 **Friend graph** (`social_friendships`): one canonical row per pair
 of profiles (`low_id < high_id`), with `requester_id`, `status`
@@ -1687,7 +1702,11 @@ asset.
 (`/local/social/*`, local-key gated, §11's channel). The node signs
 pool requests exactly as for the catalog (`social:read` /
 `social:write` scopes), fans writes out to every enabled pool with
-the catalog's per-pool outcome reporting, caches the friends list
+the catalog's per-pool outcome reporting (each outcome also carries
+the pool's own error code as data, so a partial success never hides
+a coded refusal from a pool that said no), merges multi-pool
+search into a single deduped page whose size honors the requested
+limit, with a total that counts each profile once, caches the friends list
 for 15 s per profile (invalidated by any friend mutation or profile
 delete), and answers `{"ok": false, "error": "no_pool_configured"}`
 when no pool is enabled — the catalog's shape. A node whose user

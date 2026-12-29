@@ -58,6 +58,7 @@ class FakePoolClient:
         self.unpublished: list[str] = []
         self.presence: list[tuple] = []
         self.presence_cleared: list[str] = []
+        self.friends_result = None
         self.searches: list[tuple] = []
         self.friend_lists = 0
         self.friend_requests: list[tuple] = []
@@ -117,6 +118,8 @@ class FakePoolClient:
     def list_social_friends(self, profile_key):
         self._maybe_raise("list_social_friends")
         self.friend_lists += 1
+        if self.friends_result is not None:
+            return self.friends_result
         return {"friends": [{"id": "prof-2", "handle": "bob"}],
                 "incoming": [], "outgoing": []}
 
@@ -141,11 +144,37 @@ class FakePoolClient:
         return dict(BASELINES)
 
 
+class FakeTimer:
+    """threading.Timer stand-in: records instead of waiting, and
+    fires only when the test says so (and only if not cancelled)."""
+
+    def __init__(self, delay, fn, args):
+        self.delay = delay
+        self.fn = fn
+        self.args = args
+        self.started = False
+        self.cancelled = False
+        self.fired = False
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        if self.started and not self.cancelled and not self.fired:
+            self.fired = True
+            self.fn(*self.args)
+
+
 class SocialCase(unittest.TestCase):
     """Fresh state dir + service with stub pool clients + Flask client.
 
     The service's social clock is pinned to a fake monotonic source
-    the tests advance by hand (debounce / cache windows)."""
+    the tests advance by hand (debounce / cache windows), and its
+    timer factory to FakeTimer, so trailing flushes happen only when
+    a test fires them."""
 
     pool_ids = ("sin",)
 
@@ -156,9 +185,21 @@ class SocialCase(unittest.TestCase):
         self.service = self._make_service(self.clients)
         self.now = [1000.0]
         self.service.social_clock = lambda: self.now[0]
+        self.timers: list[FakeTimer] = []
+
+        def _timer_factory(delay, fn, args):
+            timer = FakeTimer(delay, fn, args)
+            self.timers.append(timer)
+            return timer
+
+        self.service.social_timer_factory = _timer_factory
         self.client = browser_client(create_app(self.service))
         self.raw_key = self.service.issue_local_api_key()
         self.auth = {"Authorization": f"Bearer {self.raw_key}"}
+
+    def fire_timers(self):
+        for timer in list(self.timers):
+            timer.fire()
 
     def _make_service(self, clients):
         config = Config(state_dir=self.tmp.name, musicbrainz_min_interval_s=0.0, http_timeout_s=5)
@@ -258,7 +299,8 @@ class TestSocialProfileRoutes(SocialCase):
         self.assertEqual(res.status_code, 200)
         body = res.get_json()
         self.assertTrue(body["ok"])
-        self.assertEqual(body["pools"], [{"pool": "sin", "ok": True, "error": None}])
+        self.assertEqual(body["pools"],
+                         [{"pool": "sin", "ok": True, "error": None, "code": None}])
         # The pool's owner view (with the friend code) rides back.
         self.assertEqual(body["result"]["friend_code"], "SS-AAAA-BBBB")
         (key, payload), = self.clients["sin"].published
@@ -391,6 +433,185 @@ class TestPresenceDebounce(SocialCase):
         self.assertNotIn("pk-alice", self.service._social_presence)
 
 
+class TestPresenceGate(SocialCase):
+    """§3.3 on the node: presence is never transmitted when the
+    profile state this node has seen says nobody may read it."""
+
+    def publish(self, **overrides):
+        body = {**PROFILE_BODY, **overrides}
+        res = self.client.post("/local/social/profile", json=body, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        return res
+
+    def post_presence(self, **overrides):
+        return self.client.post("/local/social/presence",
+                                json={**PRESENCE, **overrides}, headers=self.auth)
+
+    def test_show_now_playing_off_never_transmits(self):
+        self.publish(show_now_playing=False)
+        res = self.post_presence()
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(self.clients["sin"].presence, [])
+
+    def test_code_only_with_no_friends_never_transmits(self):
+        fake = self.clients["sin"]
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.publish(visibility="code_only")
+        res = self.post_presence()
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(fake.presence, [])
+        # The node learned the friend count on demand to decide.
+        self.assertEqual(fake.friend_lists, 1)
+
+    def test_friends_only_with_an_accepted_friend_transmits(self):
+        self.publish(visibility="friends_only")
+        res = self.post_presence()
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("gated", res.get_json())
+        self.assertEqual(len(self.clients["sin"].presence), 1)
+
+    def test_public_with_no_friends_transmits(self):
+        self.clients["sin"].friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.publish(visibility="public")
+        res = self.post_presence()
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("gated", res.get_json())
+        self.assertEqual(len(self.clients["sin"].presence), 1)
+
+    def test_profile_the_node_never_saw_publish_passes_through(self):
+        # No publish through this node (e.g. it restarted): the node
+        # has no gate state, so SoulSync's gate and SIN's own
+        # presence_disabled refusal are the backstops.
+        res = self.post_presence()
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("gated", res.get_json())
+        self.assertEqual(len(self.clients["sin"].presence), 1)
+
+    def test_toggling_off_retires_a_pending_payload(self):
+        fake = self.clients["sin"]
+        self.publish()
+        self.post_presence()
+        self.post_presence(track_title="Song Two")  # debounced, pending
+        self.assertEqual(len(fake.presence), 1)
+        self.publish(show_now_playing=False)
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 1)  # never flushed
+
+    def test_gate_closing_clears_live_presence_exactly_once(self):
+        fake = self.clients["sin"]
+        self.publish(visibility="friends_only")
+        self.post_presence()
+        self.assertEqual(len(fake.presence), 1)
+        # The only friend is removed; the next beat finds the gate
+        # closed and clears what the node had put on the pool.
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.client.post("/local/social/friends/remove",
+                         json={"profile_key": "pk-alice", "friendship_id": "f1"},
+                         headers=self.auth)
+        res = self.post_presence()
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])
+        res = self.post_presence()
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])  # still once
+
+
+class TestPresenceTrailingFlush(SocialCase):
+    """The debounce's remembered payload is flushed when the window
+    closes — a final update inside the window is not lost."""
+
+    def test_final_update_inside_the_window_is_flushed(self):
+        fake = self.clients["sin"]
+        self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.client.post("/local/social/presence",
+                         json={**PRESENCE, "track_title": "Song Two"}, headers=self.auth)
+        self.assertEqual(len(fake.presence), 1)
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 2)
+        self.assertEqual(fake.presence[1][1]["track_title"], "Song Two")
+        # Nothing left pending: firing again sends nothing more.
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 2)
+
+    def test_flush_waits_out_the_window(self):
+        fake = self.clients["sin"]
+        self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.client.post("/local/social/presence",
+                         json={**PRESENCE, "track_title": "Song Two"}, headers=self.auth)
+        self.fire_timers()  # fired early: the window has not closed
+        self.assertEqual(len(fake.presence), 1)
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 2)
+
+    def test_clear_cancels_the_pending_flush(self):
+        fake = self.clients["sin"]
+        self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.client.post("/local/social/presence",
+                         json={**PRESENCE, "track_title": "Song Two"}, headers=self.auth)
+        self.client.delete("/local/social/presence",
+                           json={"profile_key": "pk-alice"}, headers=self.auth)
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 1)  # the clear stands
+
+    def test_failed_flush_retries_one_window_later(self):
+        fake = self.clients["sin"]
+        self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.client.post("/local/social/presence",
+                         json={**PRESENCE, "track_title": "Song Two"}, headers=self.auth)
+        fake.errors["update_social_presence"] = PoolError(
+            "pool SIN social presence update failed: HTTP 503 {'error': 'unavailable'}",
+            status=503, code="unavailable")
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 1)  # the flush failed
+        del fake.errors["update_social_presence"]
+        self.now[0] += 5.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 2)
+        self.assertEqual(fake.presence[1][1]["track_title"], "Song Two")
+
+    def test_flush_respects_a_gate_that_closed_meanwhile(self):
+        fake = self.clients["sin"]
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.client.post("/local/social/profile", json=PROFILE_BODY, headers=self.auth)
+        self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.client.post("/local/social/presence",
+                         json={**PRESENCE, "track_title": "Song Two"}, headers=self.auth)
+        # The profile goes code_only with still zero friends: the
+        # remembered payload must be dropped, not flushed.
+        self.client.post("/local/social/profile",
+                         json={**PROFILE_BODY, "visibility": "code_only"},
+                         headers=self.auth)
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 1)
+
+
+class TestSocialWriteOutcomeCodes(SocialCase):
+    pool_ids = ("sin", "other")
+
+    def test_partial_success_keeps_the_refusing_pools_code(self):
+        self.clients["other"].errors["update_social_presence"] = PoolError(
+            "pool OTHER social presence update failed: HTTP 409 "
+            "{'error': 'presence_disabled'}",
+            status=409, code="presence_disabled")
+        res = self.client.post("/local/social/presence", json=PRESENCE, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        outcomes = {entry["pool"]: entry for entry in body["pools"]}
+        self.assertEqual(outcomes["sin"],
+                         {"pool": "sin", "ok": True, "error": None, "code": None})
+        self.assertFalse(outcomes["other"]["ok"])
+        self.assertEqual(outcomes["other"]["code"], "presence_disabled")
+
+
 class TestFriendsCache(SocialCase):
     def test_second_get_within_15s_hits_the_cache(self):
         fake = self.clients["sin"]
@@ -480,6 +701,38 @@ class TestSocialSearchMerge(SocialCase):
         self.assertEqual(body["total"], 3)
         self.assertEqual(self.clients["sin"].searches, [("o", 20, 0)])
         self.assertEqual(self.clients["other"].searches, [("o", 20, 0)])
+
+    def _seed_two_pools(self):
+        self.clients["sin"].results = [
+            {"id": "prof-2", "handle": "bob", "display_name": "Bob"},
+            {"id": "prof-3", "handle": "carol", "display_name": "Carol"},
+        ]
+        self.clients["other"].results = [
+            {"id": "prof-2", "handle": "bob", "display_name": "Bob (copy)"},
+            {"id": "prof-4", "handle": "dan", "display_name": "Dan"},
+        ]
+
+    def test_search_page_never_exceeds_the_limit(self):
+        self._seed_two_pools()
+        res = self.client.get("/local/social/search?q=o&limit=1&offset=0", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual([r["handle"] for r in body["results"]], ["bob"])
+        # The duplicate bob is counted once in the total, not twice.
+        self.assertEqual(body["total"], 3)
+        self.assertEqual(self.clients["sin"].searches, [("o", 1, 0)])
+        self.assertEqual(self.clients["other"].searches, [("o", 1, 0)])
+
+    def test_search_offset_pages_into_the_merged_list(self):
+        self._seed_two_pools()
+        res = self.client.get("/local/social/search?q=o&limit=1&offset=1", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual([r["handle"] for r in body["results"]], ["carol"])
+        self.assertEqual(body["total"], 3)
+        # Each pool is asked for the whole window from the start.
+        self.assertEqual(self.clients["sin"].searches, [("o", 2, 0)])
+        self.assertEqual(self.clients["other"].searches, [("o", 2, 0)])
 
 
 class StubResponse:
