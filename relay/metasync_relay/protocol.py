@@ -57,8 +57,16 @@ MAX_MESSAGE_BYTES = 1_048_576  # 1MB: any non-answer message
 MAX_FRAME_BYTES = 8_388_608  # 8MB: any single frame, answers included
 DEFAULT_ANSWER_CAP_BYTES = 8_388_608  # 8MB of answers admitted per query
 
-QUERY_KINDS = frozenset({"artist", "album", "track"})
+QUERY_KINDS = frozenset({"artist", "album", "track", "identify"})
 QUERY_MODES = frozenset({"exact", "text"})
+# The identify kind (Hear, design-hear.md section 6) carries its own
+# mode and payload instead of subjects/terms: a base64 fp v1 query
+# blob (~6 KB for a 12 s capture — far inside MAX_MESSAGE_BYTES, so
+# no per-query byte cap needed raising for this kind), the format
+# version and the capture duration.
+IDENTIFY_MODE = "identify"
+_MAX_LANDMARKS_B64_CHARS = 65536  # ~48 KB of blob: generous headroom
+_MAX_DURATION_S = 3600.0
 NODE_MODES = frozenset({"full", "own_library", "leech"})
 REPLY_ENCODINGS = frozenset({"zstd-dict1", "none"})
 
@@ -95,11 +103,16 @@ class Hello:
 class Query:
     query_id: str  # normalized: 32 lowercase hex chars (128 bits)
     kind: str
-    mode: str  # "exact" | "text"
+    mode: str  # "exact" | "text" | "identify" (the identify kind only)
     subjects: tuple[str, ...] = ()
     terms: tuple[str, ...] = ()
     reply_key: bytes | None = None  # raw 32-byte X25519 public key (v2)
     reply_encoding: str | None = None
+    # Identify kind only: the fp v1 query blob, its format version
+    # and the capture duration in seconds.
+    landmarks_b64: str | None = None
+    format_version: int | None = None
+    duration_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -241,10 +254,66 @@ def _parse_hello(obj: dict) -> Hello:
     )
 
 
+def _parse_identify_query(obj: dict) -> Query:
+    """The Hear identify kind: mode "identify", a base64 fp v1 query
+    blob and its format version; duration optional. subjects/terms
+    belong to the metadata modes — carrying either here is the same
+    wrong-mode refusal those modes apply to each other."""
+    if obj.get("mode") != IDENTIFY_MODE:
+        raise ProtocolError("bad_query_mode")
+    if "subjects" in obj or "terms" in obj:
+        raise ProtocolError("unknown_field")
+    _require_keys(obj, frozenset({"landmarks_b64", "format_version"}))
+    landmarks = obj["landmarks_b64"]
+    if (
+        not isinstance(landmarks, str)
+        or not landmarks
+        or len(landmarks) > _MAX_LANDMARKS_B64_CHARS
+    ):
+        raise ProtocolError("bad_landmarks")
+    format_version = obj["format_version"]
+    if not _is_int(format_version) or format_version < 1:
+        raise ProtocolError("bad_format_version")
+    duration = obj.get("duration_s")
+    if duration is not None:
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not 0 < float(duration) <= _MAX_DURATION_S
+        ):
+            raise ProtocolError("bad_duration")
+        duration = float(duration)
+    reply_key: bytes | None = None
+    if "reply_key" in obj:
+        reply_key = decode_base64url(obj["reply_key"], 32)
+        if reply_key is None:
+            raise ProtocolError("bad_reply_key")
+    reply_encoding: str | None = None
+    if "reply_encoding" in obj:
+        if (
+            not isinstance(obj["reply_encoding"], str)
+            or obj["reply_encoding"] not in REPLY_ENCODINGS
+        ):
+            raise ProtocolError("bad_reply_encoding")
+        reply_encoding = obj["reply_encoding"]
+    return Query(
+        query_id=parse_query_id(obj["query_id"]),
+        kind="identify",
+        mode=IDENTIFY_MODE,
+        reply_key=reply_key,
+        reply_encoding=reply_encoding,
+        landmarks_b64=landmarks,
+        format_version=format_version,
+        duration_s=duration,
+    )
+
+
 def _parse_query(obj: dict) -> Query:
     _require_keys(obj, frozenset({"type", "query_id", "kind", "mode"}))
     if not isinstance(obj["kind"], str) or obj["kind"] not in QUERY_KINDS:
         raise ProtocolError("bad_kind")
+    if obj["kind"] == "identify":
+        return _parse_identify_query(obj)
     if not isinstance(obj["mode"], str) or obj["mode"] not in QUERY_MODES:
         raise ProtocolError("bad_query_mode")
     query_id = parse_query_id(obj["query_id"])
@@ -419,7 +488,12 @@ def query_to_json(query: Query, version: int = 1) -> str:
         "kind": query.kind,
         "mode": query.mode,
     }
-    if query.mode == "exact":
+    if query.kind == "identify":
+        obj["landmarks_b64"] = query.landmarks_b64
+        obj["format_version"] = query.format_version
+        if query.duration_s is not None:
+            obj["duration_s"] = query.duration_s
+    elif query.mode == "exact":
         obj["subjects"] = list(query.subjects)
     else:
         obj["terms"] = list(query.terms)
