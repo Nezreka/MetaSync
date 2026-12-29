@@ -280,6 +280,8 @@ describe("sin §3A: key exchange + access tokens (fake db)", () => {
       "meta:read",
       "catalog:read",
       "catalog:publish",
+      "social:read",
+      "social:write",
     ]);
     // The token is a pool-signed JWS with the contract's claims.
     const [h, p] = body.access_token.split(".");
