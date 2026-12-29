@@ -45,6 +45,15 @@ from .weekutil import closed_week_start, iso_week_string
 # How many complete weekly library snapshots the churn rule keeps.
 _SNAPSHOT_WEEKS = 3
 
+# Social (MetaSync Social): presence pushes are debounced to at most
+# one SIN push per profile per this window (SoulSync heartbeats
+# continuously; the latest payload wins on the next allowed push),
+# the friends list is cached per profile for this long, and the
+# global baselines for an hour (SIN itself caches them for an hour).
+_SOCIAL_PRESENCE_DEBOUNCE_S = 5.0
+_SOCIAL_FRIENDS_CACHE_S = 15.0
+_SOCIAL_BASELINES_CACHE_S = 3600.0
+
 # A claims-store build is due again this long after the last
 # completed one (the export walk is incremental; this cadence is
 # what bounds how stale the node's answers can get).
@@ -292,6 +301,16 @@ class NodeService:
         self._meta_construct_lock = threading.RLock()
         self._meta_lock = threading.Lock()
         self._meta_build_thread: threading.Thread | None = None
+        # Social (MetaSync Social) in-memory state: presence debounce
+        # (profile_key -> {"at": monotonic, "payload": latest unsent}),
+        # the per-profile friends cache (profile_key -> (monotonic,
+        # body)), and the single baselines cache entry. All process-
+        # local by design — a restart just re-fetches / re-pushes.
+        # social_clock is time.monotonic in production; tests pin it.
+        self.social_clock: Callable[[], float] = time.monotonic
+        self._social_presence: dict[str, dict[str, Any]] = {}
+        self._social_friends_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._social_baselines_cache: tuple[float, dict[str, Any]] | None = None
         # A job record persisted as "running" across a restart is a corpse:
         # its thread died with the old process. Close it out honestly.
         stale_job = self.store.state.get("report_job") or {}
@@ -1278,6 +1297,332 @@ class NodeService:
         if errors:
             out["errors"] = errors
         return out, 200
+
+    # -- social profiles (MetaSync Social, 100% opt-in) -----------------
+    # The local /local/social/* surface, mirroring the catalog section
+    # above: writes fan out to every enabled pool (each pool scopes
+    # the write to this node's publisher identity, so the fan-out can
+    # only ever write OUR profiles), reads take the first pool that
+    # answers, and no enabled pool is the catalog's
+    # {"ok": False, "error": "no_pool_configured"}, 400 everywhere.
+    def _social_write(self, call: Callable[[PoolClient], dict[str, Any]], *,
+                      all_must_succeed: bool = False) -> tuple[dict[str, Any], int]:
+        """Run one social write against every enabled pool.
+
+        Default (publish) semantics, like local_catalog_publish: at
+        least one pool accepting is a success, and when all refuse,
+        the first pool error CODE (e.g. SIN's "presence_disabled")
+        outranks human messages. With ``all_must_succeed`` (deletes),
+        like local_catalog_unpublish: a pool 404 counts as success
+        (already gone is the desired end state) but any hard failure
+        anywhere fails the whole call — the profile must not be
+        reported gone while a pool still serves it."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        outcomes: list[dict[str, Any]] = []
+        first_error: str | None = None
+        first_coded_error: str | None = None
+        first_result: dict[str, Any] | None = None
+        accepted = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                result = call(client)
+                outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                accepted = True
+                if first_result is None and isinstance(result, dict):
+                    first_result = result
+            except PoolNotAvailable as err:
+                if all_must_succeed:
+                    outcomes.append({"pool": pool["id"], "ok": True, "error": None})
+                    accepted = True
+                else:
+                    outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                    if first_error is None:
+                        first_error = str(err)
+            except Exception as err:
+                outcomes.append({"pool": pool["id"], "ok": False, "error": str(err)})
+                if first_error is None:
+                    first_error = str(err)
+                if first_coded_error is None and isinstance(err, PoolError) and err.code:
+                    first_coded_error = err.code
+        if all_must_succeed:
+            if first_error is None:
+                return {"ok": True, "pools": outcomes}, 200
+            return {
+                "ok": False,
+                "error": first_coded_error or first_error or "social_write_failed",
+                "pools": outcomes,
+            }, 502
+        if accepted:
+            out: dict[str, Any] = {"ok": True, "pools": outcomes}
+            if first_result is not None:
+                out["result"] = first_result
+            return out, 200
+        return {
+            "ok": False,
+            "error": first_coded_error or first_error or "social_write_failed",
+            "pools": outcomes,
+        }, 502
+
+    def _social_read(self, call: Callable[[PoolClient], dict[str, Any]]) -> tuple[dict[str, Any], int]:
+        """Run one social read against the enabled pools: the first
+        pool that answers wins (the same profile published to several
+        pools is the same profile). A pool's coded error passes
+        through with its own status and error code intact; a 404 on
+        every pool is a plain 404; uncoded failures fall back to the
+        catalog's 502-with-first-error."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        first_error: str | None = None
+        saw_not_found = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                body = call(client)
+            except PoolNotAvailable:
+                saw_not_found = True
+                continue
+            except PoolError as err:
+                if err.code:
+                    status = err.status if 400 <= err.status < 600 else 502
+                    return {"ok": False, "error": err.code}, status
+                if first_error is None:
+                    first_error = str(err)
+                continue
+            except Exception as err:
+                if first_error is None:
+                    first_error = str(err)
+                continue
+            return body if isinstance(body, dict) else {}, 200
+        if first_error is not None:
+            return {"ok": False, "error": first_error}, 502
+        if saw_not_found:
+            return {"ok": False, "error": "not_found"}, 404
+        return {"ok": False, "error": "social_read_failed"}, 502
+
+    def _invalidate_social_friends_cache(self) -> None:
+        # Any friend mutation (or a profile delete) can change every
+        # profile's friend list — a respond by one profile changes
+        # the other's list too — so the whole cache goes, not one key.
+        self._social_friends_cache.clear()
+
+    def local_social_publish_profile(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/profile: upsert SoulSync's profile on
+        every enabled pool. The body is the profile fields plus
+        ``profile_key``; the key addresses the pool route and is not
+        part of the forwarded payload."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        profile_key = str(body.get("profile_key") or "") if isinstance(body, dict) else ""
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        payload = {k: v for k, v in body.items() if k != "profile_key"}
+        return self._social_write(lambda c: c.publish_social_profile(profile_key, payload))
+
+    def local_social_reclaim_profile(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/profile/reclaim: forward SoulSync's
+        Ed25519-signed reclaim (built after a portal key rotation) to
+        every enabled pool; the pool verifies the owner signature and
+        rebinds the profile, handle and friend graph intact."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(payload, dict) or not payload:
+            return {"ok": False, "error": "reclaim_payload_required"}, 400
+        return self._social_write(lambda c: c.reclaim_social_profile(payload))
+
+    def local_social_rotate_code(self, profile_key: str) -> tuple[dict[str, Any], int]:
+        """POST /local/social/profile/rotate-code: rotate the
+        profile's friend code on every enabled pool."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        return self._social_write(lambda c: c.rotate_social_friend_code(profile_key))
+
+    def local_social_delete_profile(self, profile_key: str) -> tuple[dict[str, Any], int]:
+        """DELETE /local/social/profile: unpublish the profile from
+        every enabled pool (all must succeed-or-404, like catalog
+        unpublish), and drop its local presence/friends state."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.unpublish_social_profile(profile_key), all_must_succeed=True)
+        if payload.get("ok"):
+            self._social_presence.pop(profile_key, None)
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    def local_social_update_presence(self, profile_key: str,
+                                     payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/presence: Now Playing heartbeat,
+        debounced to at most one pool push per
+        _SOCIAL_PRESENCE_DEBOUNCE_S per profile. A push inside the
+        window only replaces the remembered latest payload and
+        reports success — SoulSync heartbeats continuously, so the
+        next allowed push carries the then-latest state; no trailing
+        flush is needed (and the pool expires presence after 5
+        minutes regardless)."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        now = self.social_clock()
+        state = self._social_presence.get(profile_key)
+        if state is not None and now - float(state.get("at") or 0.0) < _SOCIAL_PRESENCE_DEBOUNCE_S:
+            state["payload"] = payload
+            return {"ok": True, "debounced": True}, 200
+        result, status = self._social_write(
+            lambda c: c.update_social_presence(profile_key, payload))
+        if result.get("ok"):
+            self._social_presence[profile_key] = {"at": now, "payload": payload}
+        return result, status
+
+    def local_social_clear_presence(self, profile_key: str) -> tuple[dict[str, Any], int]:
+        """DELETE /local/social/presence: clear Now Playing on every
+        enabled pool immediately (never debounced), and drop any
+        debounce state for the profile."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        self._social_presence.pop(profile_key, None)
+        return self._social_write(
+            lambda c: c.clear_social_presence(profile_key), all_must_succeed=True)
+
+    def local_social_search(self, q: str, limit: int, offset: int) -> tuple[dict[str, Any], int]:
+        """GET /local/social/search: query every enabled pool and
+        merge, deduping by profile id (falling back to handle): the
+        same profile published to more than one pool is one result."""
+        pools = self.pools()
+        if not pools:
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        total = 0
+        errors: dict[str, str] = {}
+        first_error: str | None = None
+        answered = False
+        for pool in pools:
+            client = self.pool_client(pool)
+            try:
+                body = client.search_social_profiles(q, limit, offset)
+            except Exception as err:
+                errors[str(pool["id"])] = str(err)
+                if first_error is None:
+                    first_error = str(err)
+                continue
+            answered = True
+            total += int(body.get("total") or 0)
+            for item in body.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                dedupe_key = str(item.get("id") or item.get("handle") or "")
+                if dedupe_key:
+                    if dedupe_key in seen:
+                        total -= 1
+                        continue
+                    seen.add(dedupe_key)
+                results.append(item)
+        if not answered:
+            return {"ok": False, "error": first_error or "search_failed", "results": []}, 502
+        out: dict[str, Any] = {"results": results, "total": total}
+        if errors:
+            out["errors"] = errors
+        return out, 200
+
+    def local_social_get_profile(self, handle: str, as_profile_key: str = "") -> tuple[dict[str, Any], int]:
+        """GET /local/social/profile/<handle>: one profile by handle,
+        projected by the pool for the viewer ``as_profile_key``."""
+        return self._social_read(lambda c: c.get_social_profile(handle, as_profile_key))
+
+    def local_social_get_profile_by_code(self, code: str) -> tuple[dict[str, Any], int]:
+        """GET /local/social/profile/code/<code>: the preview card
+        for a friend code."""
+        return self._social_read(lambda c: c.get_social_profile_by_code(code))
+
+    def local_social_list_friends(self, profile_key: str) -> tuple[dict[str, Any], int]:
+        """GET /local/social/friends: the profile's friends /
+        incoming / outgoing, cached in memory for
+        _SOCIAL_FRIENDS_CACHE_S per profile_key (SoulSync polls this
+        for live presence; any friend mutation clears the cache)."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        cached = self._social_friends_cache.get(profile_key)
+        if cached is not None and self.social_clock() - cached[0] < _SOCIAL_FRIENDS_CACHE_S:
+            return cached[1], 200
+        payload, status = self._social_read(lambda c: c.list_social_friends(profile_key))
+        if status == 200:
+            self._social_friends_cache[profile_key] = (self.social_clock(), payload)
+        return payload, status
+
+    def local_social_request_friend(self, profile_key: str, target_handle: str = "",
+                                    target_code: str = "") -> tuple[dict[str, Any], int]:
+        """POST /local/social/friends/request: send a friend request
+        by @handle or friend code; invalidates the friends cache."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.request_social_friend(profile_key, target_handle, target_code))
+        if payload.get("ok"):
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    def local_social_respond_friend(self, profile_key: str, friendship_id: str,
+                                    action: str) -> tuple[dict[str, Any], int]:
+        """POST /local/social/friends/respond: accept / decline /
+        block a request; invalidates the friends cache."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        if not friendship_id:
+            return {"ok": False, "error": "friendship_id_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.respond_social_friend(profile_key, friendship_id, action))
+        if payload.get("ok"):
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    def local_social_remove_friend(self, profile_key: str, friendship_id: str) -> tuple[dict[str, Any], int]:
+        """POST /local/social/friends/remove: unfriend / cancel /
+        unblock (all pools must succeed-or-404, like a delete);
+        invalidates the friends cache."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        if not friendship_id:
+            return {"ok": False, "error": "friendship_id_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.remove_social_friend(profile_key, friendship_id),
+            all_must_succeed=True)
+        if payload.get("ok"):
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    def local_social_baselines(self) -> tuple[dict[str, Any], int]:
+        """GET /local/social/baselines: the pool's global genre /
+        obscurity baselines, cached in memory for
+        _SOCIAL_BASELINES_CACHE_S (SIN composes them weekly and
+        serves them with a 1h cache header; the node's hour matches)."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        cached = self._social_baselines_cache
+        if cached is not None and self.social_clock() - cached[0] < _SOCIAL_BASELINES_CACHE_S:
+            return cached[1], 200
+        payload, status = self._social_read(lambda c: c.get_social_baselines())
+        if status == 200:
+            self._social_baselines_cache = (self.social_clock(), payload)
+        return payload, status
 
     # -- metadata network (relay transport, DESIGN-METADATA.md section 10) --
     def _meta_relay_url(self) -> str:

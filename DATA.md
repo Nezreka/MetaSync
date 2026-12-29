@@ -1607,7 +1607,93 @@ one place the full record is rendered whole
   touching it — the §19 `meta_status` doctrine, applied to a
   browser surface.
 
-## 21. Known issue — provider-index resolution without standing (named, not fixed here)
+## 21. Social profiles (opt-in; a separate system from the tallies)
+
+Everything in §§1–20 describes the anonymous weekly signal system:
+binary per-item counts, keyed by MusicBrainz IDs, with no accounts
+and no per-person rows. **Social is a second, independent system that
+shares only the pool connection.** The separation is structural, not
+a promise: the `social_*` tables are never joined to `raw_reports`,
+`report_tokens`, `aggregate_counts`, `aggregates`, or `portal_users`,
+and a user who never enables Social has **zero rows** in any of them.
+
+**What a social profile stores on the backend** (migration 0016,
+`social_profiles`): one row per `(publisher_key_id, profile_key)` —
+`handle` (lowercase, unique), `display_name`, `bio`, an optional tiny
+WebP `avatar_data_url` (≤24 KB), `avatar_color`, `visibility`
+(`public` | `code_only` | `friends_only`, default `code_only`), a
+rotatable `friend_code`, the display switches `show_now_playing`
+(**default false**), `show_top_plays`, `show_playlists`, a rolling
+`stats_snapshot` (30-day / 6-month top artists, tracks, albums and
+genres — a summary overwritten in place on refresh, never appended
+to a history), up to 25 public playlist `playlist_entry_keys`, and
+the profile's `owner_public_key` (below). Reads project the row by
+viewer: `publisher_key_id`, the raw node id, `friend_code` (except to
+the owner) and `owner_public_key` are never returned to other users,
+and a `friends_only` profile answers 404 to non-friends.
+
+**Presence** (`social_presence`): one row per profile, overwritten in
+place — track / artist / album titles, MusicBrainz IDs, duration,
+position, paused — with a **5-minute expiry**; expired rows are
+omitted from reads. It is a current-state cell, never a log: nothing
+appends to it and no history is kept anywhere. It is also gated
+twice. SoulSync and the node never transmit presence at all unless
+`show_now_playing` is true **and** someone can see it (the profile is
+`public`, or the profile has at least one accepted friend); and the
+server enforces its half — a presence PUT for a profile with
+`show_now_playing = false` is refused (`409 presence_disabled`) and
+any stale row deleted, and toggling the setting off deletes the row
+in the same transaction as the profile update. The node additionally
+debounces pushes to at most one per 5 s per profile (latest payload
+wins; no trailing flush — SoulSync heartbeats continuously).
+
+**Friend graph** (`social_friendships`): one canonical row per pair
+of profiles (`low_id < high_id`), with `requester_id`, `status`
+(`pending` | `accepted` | `blocked`) and `blocked_by_id`. A
+reciprocal request auto-accepts; deleting a profile cascades its
+presence and friendships away. `social_handle_holds` reserves a
+deleted or renamed profile's handle for 90 days, keyed to the
+profile's **owner key** (below), so only the original owner can
+reclaim it.
+
+**Ownership and reclaim.** Every profile carries an immutable
+Ed25519 `owner_public_key`; the matching private key lives only in
+SoulSync (encrypted at rest, part of the server backup). Routine
+writes are scoped by `publisher_key_id` as with the catalog — but
+the profile is not welded to the portal key. After a portal key
+rotation, a node rebind, or a backup restore on new hardware,
+SoulSync signs `reclaim:<profile_id>:<new_profile_key>:<timestamp>:<nonce>`
+with the owner private key and calls `POST /v1/social/profiles/reclaim`;
+the backend verifies the signature against `owner_public_key` and
+atomically rebinds `publisher_key_id` / `publisher_node_id` /
+`profile_key` on the existing row. Handle, friend code, friendships
+and holds survive intact, and the flow never reads `portal_users` —
+the backend never sees a portal user id (P3 holds for social exactly
+as for reports). Lose the server **and** its backup and the identity
+is unrecoverable, by design: there is no account recovery because
+there is no account.
+
+**Baselines** (`social_baselines`): a single `latest` row — `week`,
+`genre_shares`, `obscurity_bands` — composed weekly by the backend's
+compose workflow from the **anonymous** aggregate counts plus public
+ListenBrainz popularity data, and published by an admin-only POST.
+No social profile feeds it. Nodes fetch it (and cache it for an
+hour) so SoulSync can compute genre lift and obscurity percentile
+against the network locally. The CC0 taste map is not part of this
+table: it ships as an immutable, SHA-256-verified GitHub Release
+asset.
+
+**Node side.** SoulSync talks only to its local node
+(`/local/social/*`, local-key gated, §11's channel). The node signs
+pool requests exactly as for the catalog (`social:read` /
+`social:write` scopes), fans writes out to every enabled pool with
+the catalog's per-pool outcome reporting, caches the friends list
+for 15 s per profile (invalidated by any friend mutation or profile
+delete), and answers `{"ok": false, "error": "no_pool_configured"}`
+when no pool is enabled — the catalog's shape. A node whose user
+never enables Social makes no social pool calls at all.
+
+## 22. Known issue — provider-index resolution without standing (named, not fixed here)
 
 - **A planted provider link can steer local resolution.** A
   provider ref (`deezer:X`) resolves locally through the provider

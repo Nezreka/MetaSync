@@ -29,6 +29,10 @@ MACHINE_POST_PATHS = frozenset({
     "/local/handoff/pool-key", "/local/disconnect",
     "/local/meta/preview", "/local/meta/query",
     "/local/catalog/publish", "/local/catalog/unpublish",
+    "/local/social/profile", "/local/social/profile/reclaim",
+    "/local/social/profile/rotate-code", "/local/social/presence",
+    "/local/social/friends/request", "/local/social/friends/respond",
+    "/local/social/friends/remove",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -369,6 +373,134 @@ def create_app(service: NodeService) -> Flask:
             request.args.get("genre", ""),
             request.args.get("tag", ""),
         )
+        return payload, status
+
+    @app.post("/local/social/profile")
+    @local_key_required
+    def local_social_profile_publish():
+        # SoulSync publishes one of its profiles: the profile fields
+        # plus profile_key are forwarded to every enabled pool, which
+        # scopes the write to this node's publisher identity.
+        payload, status = service.local_social_publish_profile(_json_body())
+        return payload, status
+
+    @app.post("/local/social/profile/reclaim")
+    @local_key_required
+    def local_social_profile_reclaim():
+        # After a portal key rotation: SoulSync's Ed25519-signed
+        # reclaim payload ({"payload": {...}}, or the payload itself).
+        body = _json_body()
+        inner = body.get("payload")
+        payload, status = service.local_social_reclaim_profile(
+            inner if isinstance(inner, dict) else body)
+        return payload, status
+
+    @app.post("/local/social/profile/rotate-code")
+    @local_key_required
+    def local_social_profile_rotate_code():
+        body = _json_body()
+        payload, status = service.local_social_rotate_code(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.delete("/local/social/profile")
+    @local_key_required
+    def local_social_profile_delete():
+        body = _json_body()
+        payload, status = service.local_social_delete_profile(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.post("/local/social/presence")
+    @local_key_required
+    def local_social_presence_update():
+        # Now Playing heartbeat: {profile_key, ...presence fields}.
+        # The service debounces to one pool push per 5s per profile.
+        body = _json_body()
+        profile_key = str(body.get("profile_key") or "")
+        presence = {k: v for k, v in body.items() if k != "profile_key"}
+        payload, status = service.local_social_update_presence(profile_key, presence)
+        return payload, status
+
+    @app.delete("/local/social/presence")
+    @local_key_required
+    def local_social_presence_clear():
+        body = _json_body()
+        payload, status = service.local_social_clear_presence(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.get("/local/social/search")
+    @local_key_required
+    def local_social_search():
+        limit = request.args.get("limit", default=20, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        payload, status = service.local_social_search(
+            request.args.get("q", ""),
+            20 if limit is None else limit,
+            0 if offset is None else offset,
+        )
+        return payload, status
+
+    @app.get("/local/social/profile/<handle>")
+    @local_key_required
+    def local_social_profile_get(handle):
+        payload, status = service.local_social_get_profile(
+            handle, request.args.get("as_profile_key", ""))
+        return payload, status
+
+    @app.get("/local/social/profile/code/<code>")
+    @local_key_required
+    def local_social_profile_get_by_code(code):
+        payload, status = service.local_social_get_profile_by_code(code)
+        return payload, status
+
+    @app.get("/local/social/friends")
+    @local_key_required
+    def local_social_friends_list():
+        # Cached 15s per profile_key in the service; any friend
+        # mutation (or a profile delete) invalidates it.
+        payload, status = service.local_social_list_friends(
+            request.args.get("profile_key", ""))
+        return payload, status
+
+    @app.post("/local/social/friends/request")
+    @local_key_required
+    def local_social_friends_request():
+        body = _json_body()
+        payload, status = service.local_social_request_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("target_handle") or ""),
+            str(body.get("target_code") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/friends/respond")
+    @local_key_required
+    def local_social_friends_respond():
+        body = _json_body()
+        payload, status = service.local_social_respond_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("friendship_id") or ""),
+            str(body.get("action") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/friends/remove")
+    @local_key_required
+    def local_social_friends_remove():
+        body = _json_body()
+        payload, status = service.local_social_remove_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("friendship_id") or ""),
+        )
+        return payload, status
+
+    @app.get("/local/social/baselines")
+    @local_key_required
+    def local_social_baselines():
+        # Global genre/obscurity baselines, cached 1h in the service.
+        payload, status = service.local_social_baselines()
         return payload, status
 
     @app.post("/local/disconnect")

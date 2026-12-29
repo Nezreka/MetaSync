@@ -11,6 +11,16 @@ PERMISSION MODEL (Boulder's rule), enforced HERE, on the node's side:
                            public playlist catalog entries)
     DELETE /v1/catalog/playlists/:entryKey  (remove its own entry)
     GET  /v1/catalog/search  (search the public playlist catalog)
+    PUT/DELETE /v1/social/profiles/:profileKey, POST .../reclaim,
+    POST .../:profileKey/rotate-code, PUT/DELETE .../:profileKey/presence
+                           (publish this node's OWN opt-in social
+                           profiles and their Now Playing presence)
+    GET  /v1/social/search, /v1/social/profiles/by-handle/:handle,
+         /v1/social/profiles/by-code/:code, /v1/social/friends,
+         /v1/social/baselines  (read the opt-in social graph)
+    POST /v1/social/friends/request, /v1/social/friends/respond,
+    DELETE /v1/social/friends/:id  (mutate this node's OWN profiles'
+                           friendships)
 - The ADMIN operations exist only on a pool joined with role "admin"
   (Boulder's official MetaSync):
     POST /v1/aggregate     (trigger aggregation)
@@ -45,6 +55,13 @@ INDEX_KINDS = ("trending", "most-wanted", "breakouts")
 NODE_OPERATIONS = (
     "post_report", "get_index", "get_playlists", "get_whoami",
     "publish_catalog_entry", "unpublish_catalog_entry", "search_catalog",
+    "publish_social_profile", "rotate_social_friend_code",
+    "unpublish_social_profile", "reclaim_social_profile",
+    "update_social_presence", "clear_social_presence",
+    "search_social_profiles", "get_social_profile",
+    "get_social_profile_by_code", "list_social_friends",
+    "request_social_friend", "respond_social_friend",
+    "remove_social_friend", "get_social_baselines",
 )
 ADMIN_OPERATIONS = ("post_aggregate", "publish_playlists")
 
@@ -603,6 +620,238 @@ class PoolClient:
             "limit": body.get("limit"),
             "offset": body.get("offset"),
         }
+
+    # -- social profiles (MetaSync Social, 100% opt-in) ----------------
+    # Mirrors the catalog methods above: every social write is scoped
+    # by the pool to this node's publisher identity, so these calls can
+    # only ever touch OUR profiles. Errors preserve the pool's own
+    # machine-readable code (e.g. SIN's "presence_disabled") on the
+    # PoolError, exactly like publish_catalog_entry, so the local
+    # service can surface that exact code to SoulSync.
+    def _social_error(self, what: str, status: int, body: Any) -> PoolError:
+        code = body.get("error") if isinstance(body, dict) else None
+        return PoolError(
+            f"pool {self.name} {what} failed: HTTP {status} {str(body)[:200]}",
+            status=status,
+            code=code if isinstance(code, str) else None)
+
+    def publish_social_profile(self, profile_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Publish (or update) one of this node's OWN social profiles."""
+        self._require("publish_social_profile")
+        if not profile_key:
+            raise ValueError("social profile publish needs a profile_key")
+        status, body = self._request(
+            "PUT", f"/v1/social/profiles/{quote(str(profile_key), safe='')}", payload)
+        if status >= 400:
+            raise self._social_error("social profile publish", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def rotate_social_friend_code(self, profile_key: str) -> dict[str, Any]:
+        """Rotate one of our profiles' friend codes. Existing
+        friendships are unaffected (SIN-side guarantee)."""
+        self._require("rotate_social_friend_code")
+        if not profile_key:
+            raise ValueError("friend code rotation needs a profile_key")
+        status, body = self._request(
+            "POST", f"/v1/social/profiles/{quote(str(profile_key), safe='')}/rotate-code", {})
+        if status >= 400:
+            raise self._social_error("social friend code rotation", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def unpublish_social_profile(self, profile_key: str) -> dict[str, Any]:
+        """Delete one of our social profiles (cascades presence and
+        friendships on the pool). A pool 404 surfaces as
+        PoolNotAvailable so callers can treat "already gone" as done,
+        mirroring unpublish_catalog_entry."""
+        self._require("unpublish_social_profile")
+        if not profile_key:
+            raise ValueError("social profile unpublish needs a profile_key")
+        status, body = self._request(
+            "DELETE", f"/v1/social/profiles/{quote(str(profile_key), safe='')}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social profile '{profile_key}'", status=404)
+        if status >= 400:
+            raise self._social_error("social profile unpublish", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def reclaim_social_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Rebind a profile to this node's current pool key after a
+        portal key rotation, proven by the profile's Ed25519 owner
+        signature carried in ``payload`` (built and signed by
+        SoulSync; the node only forwards it)."""
+        self._require("reclaim_social_profile")
+        status, body = self._request("POST", "/v1/social/profiles/reclaim", payload)
+        if status >= 400:
+            raise self._social_error("social profile reclaim", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def update_social_presence(self, profile_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Push one of our profiles' Now Playing presence. The pool
+        overwrites it in place with a 5-minute TTL; a profile whose
+        show_now_playing is off is refused with 409 presence_disabled,
+        whose code this preserves."""
+        self._require("update_social_presence")
+        if not profile_key:
+            raise ValueError("presence update needs a profile_key")
+        status, body = self._request(
+            "PUT", f"/v1/social/profiles/{quote(str(profile_key), safe='')}/presence", payload)
+        if status >= 400:
+            raise self._social_error("social presence update", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def clear_social_presence(self, profile_key: str) -> dict[str, Any]:
+        """Clear one of our profiles' presence immediately. A pool
+        404 surfaces as PoolNotAvailable ("nothing to clear")."""
+        self._require("clear_social_presence")
+        if not profile_key:
+            raise ValueError("presence clear needs a profile_key")
+        status, body = self._request(
+            "DELETE", f"/v1/social/profiles/{quote(str(profile_key), safe='')}/presence")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no presence for profile '{profile_key}'", status=404)
+        if status >= 400:
+            raise self._social_error("social presence clear", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def search_social_profiles(self, q: str = "", limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        """Search the pool's public social profiles by handle /
+        display name (freshest first), mirroring search_catalog."""
+        self._require("search_social_profiles")
+        query = urlencode({"q": q, "limit": limit, "offset": offset})
+        status, body = self._request("GET", f"/v1/social/search?{query}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social profiles yet (GET /v1/social/search missing)",
+                status=404)
+        if status >= 400:
+            raise self._social_error("social search", status, body)
+        body = body if isinstance(body, dict) else {}
+        return {
+            "results": body.get("results") or [],
+            "total": body.get("total") or 0,
+            "limit": body.get("limit"),
+            "offset": body.get("offset"),
+        }
+
+    def get_social_profile(self, handle: str, as_profile_key: str = "") -> dict[str, Any]:
+        """Fetch one profile by @handle. ``as_profile_key`` names one
+        of OUR profiles as the viewer, so the pool can apply its
+        visibility projection (accepted friends see more)."""
+        self._require("get_social_profile")
+        if not handle:
+            raise ValueError("social profile lookup needs a handle")
+        path = f"/v1/social/profiles/by-handle/{quote(str(handle), safe='')}"
+        if as_profile_key:
+            path += "?" + urlencode({"as_profile_key": as_profile_key})
+        status, body = self._request("GET", path)
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no visible social profile '@{handle}'", status=404)
+        if status >= 400:
+            raise self._social_error("social profile lookup", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def get_social_profile_by_code(self, code: str) -> dict[str, Any]:
+        """Fetch the preview card for a friend code (the pool
+        rate-limits this hard against brute force)."""
+        self._require("get_social_profile_by_code")
+        if not code:
+            raise ValueError("social profile code lookup needs a code")
+        status, body = self._request(
+            "GET", f"/v1/social/profiles/by-code/{quote(str(code), safe='')}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social profile for code '{code}'", status=404)
+        if status >= 400:
+            raise self._social_error("social profile code lookup", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def list_social_friends(self, profile_key: str) -> dict[str, Any]:
+        """List one of our profiles' friends / incoming / outgoing
+        requests, as the pool projects them for that profile."""
+        self._require("list_social_friends")
+        if not profile_key:
+            raise ValueError("friends list needs a profile_key")
+        query = urlencode({"profile_key": profile_key})
+        status, body = self._request("GET", f"/v1/social/friends?{query}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social friends yet (GET /v1/social/friends missing)",
+                status=404)
+        if status >= 400:
+            raise self._social_error("social friends list", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def request_social_friend(self, profile_key: str, target_handle: str = "",
+                              target_code: str = "") -> dict[str, Any]:
+        """Send a friend request from one of our profiles, addressed
+        by @handle or by friend code (exactly one, pool-enforced)."""
+        self._require("request_social_friend")
+        if not profile_key:
+            raise ValueError("friend request needs a profile_key")
+        payload: dict[str, Any] = {"profile_key": profile_key}
+        if target_handle:
+            payload["target_handle"] = target_handle
+        if target_code:
+            payload["target_code"] = target_code
+        status, body = self._request("POST", "/v1/social/friends/request", payload)
+        if status >= 400:
+            raise self._social_error("social friend request", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def respond_social_friend(self, profile_key: str, friendship_id: str,
+                              action: str) -> dict[str, Any]:
+        """Respond to a friend request addressed to one of our
+        profiles: action is "accept", "decline" or "block"."""
+        self._require("respond_social_friend")
+        if not profile_key:
+            raise ValueError("friend response needs a profile_key")
+        if not friendship_id:
+            raise ValueError("friend response needs a friendship_id")
+        status, body = self._request("POST", "/v1/social/friends/respond", {
+            "profile_key": profile_key,
+            "friendship_id": friendship_id,
+            "action": action,
+        })
+        if status >= 400:
+            raise self._social_error("social friend response", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def remove_social_friend(self, profile_key: str, friendship_id: str) -> dict[str, Any]:
+        """Remove a friendship (or cancel an outgoing request / undo
+        a block we set) for one of our profiles. A pool 404 surfaces
+        as PoolNotAvailable ("already gone")."""
+        self._require("remove_social_friend")
+        if not profile_key:
+            raise ValueError("friend removal needs a profile_key")
+        if not friendship_id:
+            raise ValueError("friend removal needs a friendship_id")
+        query = urlencode({"profile_key": profile_key})
+        status, body = self._request(
+            "DELETE", f"/v1/social/friends/{quote(str(friendship_id), safe='')}?{query}")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social friendship '{friendship_id}'", status=404)
+        if status >= 400:
+            raise self._social_error("social friend removal", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def get_social_baselines(self) -> dict[str, Any]:
+        """Fetch the pool's global taste baselines (genre shares and
+        obscurity bands) — anonymous aggregate reference data,
+        composed weekly by the pool from its tallies, never from
+        social profiles."""
+        self._require("get_social_baselines")
+        status, body = self._request("GET", "/v1/social/baselines")
+        if status == 404:
+            raise PoolNotAvailable(
+                f"pool {self.name} has no social baselines yet (GET /v1/social/baselines missing)",
+                status=404)
+        if status >= 400:
+            raise self._social_error("social baselines", status, body)
+        return body if isinstance(body, dict) else {}
 
     # Backwards-friendly alias.
     def whoami(self) -> dict[str, Any]:
