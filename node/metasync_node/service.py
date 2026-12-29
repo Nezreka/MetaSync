@@ -11,6 +11,7 @@ SoulSync) down.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 import hmac
@@ -57,6 +58,12 @@ _SOCIAL_PRESENCE_DEBOUNCE_S = 5.0
 _SOCIAL_FRIENDS_CACHE_S = 15.0
 _SOCIAL_BASELINES_CACHE_S = 3600.0
 _SOCIAL_PRESENCE_TTL_S = 300.0
+# Search merges across pools by paging each pool's result set (SIN
+# clamps a page to 50 and offsets to 1000, so 21 pages of 50 is
+# everything SIN's API can ever hand over for one query; a pool
+# reporting more than that is flagged truncated, never silently).
+_SOCIAL_SEARCH_PAGE = 50
+_SOCIAL_SEARCH_MAX_PAGES = 21
 
 
 def _default_social_timer(delay: float, fn: Callable[..., Any],
@@ -66,6 +73,18 @@ def _default_social_timer(delay: float, fn: Callable[..., Any],
     timer = threading.Timer(max(0.0, delay), fn, args=args)
     timer.daemon = True
     return timer
+
+
+def _social_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a NodeService social method under the service's social
+    lock: presence check-and-write sequences on request threads and
+    on flush timers must serialize, or a flush whose gate check
+    passed can land after a clear and resurrect the presence."""
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._social_lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
 
 # A claims-store build is due again this long after the last
 # completed one (the export walk is incremental; this cadence is
@@ -317,21 +336,30 @@ class NodeService:
         # Social (MetaSync Social) in-memory state: presence debounce
         # (profile_key -> {"at": monotonic, "payload": latest,
         # "sent": whether the payload is what's on the pools,
+        # "live": whether ANY payload of ours is on the pools,
         # "flush_after": when a trailing flush may send it}), the
         # pending trailing-flush timers, the §3.3 presence-gate state
         # (profile_key -> {"show_now_playing", "visibility",
         # "friends"}: what this node has seen of the profile via
-        # publishes and friends fetches), the per-profile friends
-        # cache (profile_key -> (monotonic, body)), and the single
-        # baselines cache entry. All process-local by design — a
-        # restart just re-fetches / re-pushes.
+        # publishes and friends fetches), the SIN profile id ->
+        # profile_key map (reclaim addresses profiles by id; the
+        # gate state is keyed by profile_key, so a reclaim moves it),
+        # the per-profile friends cache (profile_key -> (monotonic,
+        # body)), and the single baselines cache entry. All process-
+        # local by design — a restart just re-fetches / re-pushes.
+        # Every social method runs under _social_lock: a trailing
+        # flush on its timer thread must not interleave with a clear
+        # or a publish on a request thread (check-and-write is one
+        # critical section, or a cleared presence resurrects).
         # social_clock is time.monotonic in production; tests pin it.
         # social_timer_factory builds the flush timers; tests pin it.
         self.social_clock: Callable[[], float] = time.monotonic
         self.social_timer_factory: Callable[..., Any] = _default_social_timer
+        self._social_lock = threading.RLock()
         self._social_presence: dict[str, dict[str, Any]] = {}
         self._social_presence_timers: dict[str, Any] = {}
         self._social_gate: dict[str, dict[str, Any]] = {}
+        self._social_profile_ids: dict[str, str] = {}
         self._social_friends_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._social_baselines_cache: tuple[float, dict[str, Any]] | None = None
         # A job record persisted as "running" across a restart is a corpse:
@@ -1470,6 +1498,61 @@ class NodeService:
             profile_key, {"show_now_playing": None, "visibility": None, "friends": None})
         friends = body.get("friends")
         gate["friends"] = len(friends) if isinstance(friends, list) else 0
+        # Learning the count can be the moment the gate closes (the
+        # last friend was removed): retire any live presence then,
+        # not whenever some later presence call happens to arrive.
+        self._retire_social_presence_if_gated(profile_key)
+
+    def _retire_social_presence_if_gated(self, profile_key: str) -> None:
+        """When the §3.3 gate has closed on a profile whose presence
+        this node already pushed, retire that presence: drop any
+        remembered-but-unsent payload (it must never be sent) and
+        clear the live row on the pools. A failed clear keeps the
+        live marker, so the next trigger (a publish, a friends
+        fetch, a gated call, a flush) retries it; a row that never
+        gets cleared still expires server-side within 5 minutes and
+        is never served to a viewer the tightened visibility
+        excludes. Runs wherever the node learns of the closing:
+        publish, friends recording, a gated presence call, a flush."""
+        if profile_key not in self._social_presence:
+            return
+        if not self._social_gate_blocks_presence(profile_key):
+            return
+        # The gate check itself can retire (its on-demand friends
+        # fetch records the count, which re-enters here): re-read
+        # the state instead of acting on the pre-check snapshot.
+        state = self._social_presence.get(profile_key)
+        if state is None:
+            return
+        self._cancel_social_presence_flush(profile_key)
+        state["payload"] = {}
+        state["sent"] = True
+        if not state.get("live"):
+            self._social_presence.pop(profile_key, None)
+            return
+        result, _status = self._social_write(
+            lambda c: c.clear_social_presence(profile_key), all_must_succeed=True)
+        if result.get("ok"):
+            self._social_presence.pop(profile_key, None)
+
+    def _move_social_profile_state(self, old_key: str, new_key: str) -> None:
+        """Reclaim rebinds a profile to a new profile_key: the gate
+        state and any presence state this node holds follow it, so
+        a reclaimed profile keeps its gate (and a pending flush
+        keeps its target) instead of starting over ungated."""
+        if not old_key or not new_key or old_key == new_key:
+            return
+        gate = self._social_gate.pop(old_key, None)
+        if gate is not None:
+            self._social_gate[new_key] = gate
+        self._cancel_social_presence_flush(old_key)
+        state = self._social_presence.pop(old_key, None)
+        if state is not None:
+            self._social_presence[new_key] = state
+            self._schedule_social_presence_flush(new_key)
+        cached = self._social_friends_cache.pop(old_key, None)
+        if cached is not None:
+            self._social_friends_cache[new_key] = cached
 
     def _social_gate_blocks_presence(self, profile_key: str) -> bool:
         """True when §3.3 says this node must not transmit the
@@ -1526,17 +1609,21 @@ class NodeService:
         self._social_presence_timers[profile_key] = timer
         timer.start()
 
+    @_social_locked
     def _flush_social_presence(self, profile_key: str) -> None:
         """Trailing flush: send the payload the debounce remembered.
-        Runs on the flush timer. A gated payload is dropped, never
-        sent; a failed send retries one window later while the
-        payload is still fresher than the pools' presence TTL."""
+        Runs on the flush timer, under the social lock, so the gate
+        check and the write are one critical section — a clear or a
+        gate-closing publish on another thread cannot interleave
+        and be undone by this write. A gated payload is retired,
+        never sent; a failed send retries one window later while
+        the payload is still fresher than the pools' presence TTL."""
         self._social_presence_timers.pop(profile_key, None)
         state = self._social_presence.get(profile_key)
         if state is None or state.get("sent"):
             return
         if self._social_gate_blocks_presence(profile_key):
-            state["sent"] = True
+            self._retire_social_presence_if_gated(profile_key)
             return
         now = self.social_clock()
         if now < float(state.get("flush_after") or 0.0):
@@ -1553,10 +1640,12 @@ class NodeService:
         if result.get("ok"):
             state["at"] = now
             state["sent"] = True
+            state["live"] = True
         else:
             state["flush_after"] = now + _SOCIAL_PRESENCE_DEBOUNCE_S
             self._schedule_social_presence_flush(profile_key)
 
+    @_social_locked
     def local_social_publish_profile(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """POST /local/social/profile: upsert SoulSync's profile on
         every enabled pool. The body is the profile fields plus
@@ -1572,25 +1661,48 @@ class NodeService:
             lambda c: c.publish_social_profile(profile_key, payload))
         if result.get("ok"):
             # The publish is what this node knows of the profile's
-            # §3.3 gate state (visibility / show_now_playing). A
-            # publish that turns Now Playing off also retires any
-            # remembered presence payload: it must never flush.
+            # §3.3 gate state (visibility / show_now_playing), and
+            # the pool's owner view names the SIN profile id a later
+            # reclaim will address this profile by.
             self._record_social_gate_publish(profile_key, payload)
+            view = result.get("result")
+            if isinstance(view, dict) and view.get("id"):
+                self._social_profile_ids[str(view["id"])] = profile_key
             if payload.get("show_now_playing") is False:
+                # SIN deleted the presence row in the publish
+                # transaction; just forget the local state.
                 self._drop_social_presence(profile_key)
+            else:
+                # A publish that tightens visibility can close the
+                # gate on presence already pushed: retire it here.
+                self._retire_social_presence_if_gated(profile_key)
         return result, status
 
+    @_social_locked
     def local_social_reclaim_profile(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """POST /local/social/profile/reclaim: forward SoulSync's
         Ed25519-signed reclaim (built after a portal key rotation) to
         every enabled pool; the pool verifies the owner signature and
-        rebinds the profile, handle and friend graph intact."""
+        rebinds the profile, handle and friend graph intact. The
+        node's own gate / presence state follows the profile to its
+        new profile_key (the reclaim names the profile by SIN id,
+        which the publish recorded against the old key)."""
         if not self.pools():
             return {"ok": False, "error": "no_pool_configured"}, 400
         if not isinstance(payload, dict) or not payload:
             return {"ok": False, "error": "reclaim_payload_required"}, 400
-        return self._social_write(lambda c: c.reclaim_social_profile(payload))
+        result, status = self._social_write(lambda c: c.reclaim_social_profile(payload))
+        if result.get("ok"):
+            profile_id = str(payload.get("profile_id") or "")
+            new_key = str(payload.get("new_profile_key") or "")
+            old_key = self._social_profile_ids.get(profile_id)
+            if profile_id and new_key:
+                self._social_profile_ids[profile_id] = new_key
+            if old_key:
+                self._move_social_profile_state(old_key, new_key)
+        return result, status
 
+    @_social_locked
     def local_social_rotate_code(self, profile_key: str) -> tuple[dict[str, Any], int]:
         """POST /local/social/profile/rotate-code: rotate the
         profile's friend code on every enabled pool."""
@@ -1600,6 +1712,7 @@ class NodeService:
             return {"ok": False, "error": "profile_key_required"}, 400
         return self._social_write(lambda c: c.rotate_social_friend_code(profile_key))
 
+    @_social_locked
     def local_social_delete_profile(self, profile_key: str) -> tuple[dict[str, Any], int]:
         """DELETE /local/social/profile: unpublish the profile from
         every enabled pool (all must succeed-or-404, like catalog
@@ -1613,9 +1726,13 @@ class NodeService:
         if payload.get("ok"):
             self._drop_social_presence(profile_key)
             self._social_gate.pop(profile_key, None)
+            for pid, key in list(self._social_profile_ids.items()):
+                if key == profile_key:
+                    del self._social_profile_ids[pid]
             self._invalidate_social_friends_cache()
         return payload, status
 
+    @_social_locked
     def local_social_update_presence(self, profile_key: str,
                                      payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """POST /local/social/presence: Now Playing heartbeat.
@@ -1637,19 +1754,12 @@ class NodeService:
         if not profile_key:
             return {"ok": False, "error": "profile_key_required"}, 400
         if self._social_gate_blocks_presence(profile_key):
-            prior = self._social_presence.get(profile_key)
-            self._drop_social_presence(profile_key)
-            if prior is not None and prior.get("sent"):
-                # Something of ours is still on the pools and the
-                # gate has closed since (e.g. the last accepted
-                # friend was removed): clear it once, the way
-                # SoulSync's own hook clears on a closed gate. The
-                # show_now_playing-off case never lands here — the
-                # publish that turned it off already dropped the
-                # state, and SIN deleted the row in that transaction.
-                self._social_write(
-                    lambda c: c.clear_social_presence(profile_key),
-                    all_must_succeed=True)
+            # Retire whatever of ours is on the pools (the retire
+            # drops any remembered payload and clears the live row;
+            # the show_now_playing-off case rarely lands here — the
+            # publish that turned it off already dropped the state,
+            # and SIN deleted the row in that transaction).
+            self._retire_social_presence_if_gated(profile_key)
             return {"ok": True, "gated": True}, 200
         now = self.social_clock()
         state = self._social_presence.get(profile_key)
@@ -1664,9 +1774,11 @@ class NodeService:
         if result.get("ok"):
             self._cancel_social_presence_flush(profile_key)
             self._social_presence[profile_key] = {
-                "at": now, "payload": payload, "sent": True, "flush_after": now}
+                "at": now, "payload": payload, "sent": True,
+                "live": True, "flush_after": now}
         return result, status
 
+    @_social_locked
     def local_social_clear_presence(self, profile_key: str) -> tuple[dict[str, Any], int]:
         """DELETE /local/social/presence: clear Now Playing on every
         enabled pool immediately (never debounced), and drop any
@@ -1680,50 +1792,69 @@ class NodeService:
         return self._social_write(
             lambda c: c.clear_social_presence(profile_key), all_must_succeed=True)
 
+    @_social_locked
     def local_social_search(self, q: str, limit: int, offset: int) -> tuple[dict[str, Any], int]:
         """GET /local/social/search: query every enabled pool and
         merge, deduping by profile id (falling back to handle): the
         same profile published to more than one pool is one result.
 
-        Each pool is asked for the whole window from the start
-        (offset + limit rows), the merged unique list is cut to the
-        requested page, and ``total`` is the pools' totals minus
-        every duplicate the merge actually removed — so the page
-        never exceeds ``limit`` and the total never double-counts a
-        profile two pools both hold (within the fetched window;
-        duplicates deeper than offset + limit in EVERY pool cannot
-        be observed without fetching entire result sets)."""
+        Each pool is paged through its result set for the query
+        (SIN pages at 50, so the node asks page by page until the
+        pool's reported total is held), the merged unique list is
+        cut to the requested page, and ``total`` is the size of
+        that merged list — each profile counted exactly once. SIN
+        caps offsets at 1000, so a pool reporting more matches than
+        its API can page to cannot be held in full: the response
+        then carries ``truncated`` and the total is a floor, said
+        out loud rather than silently. A pool that errors anywhere
+        (including answering with a malformed body) contributes
+        nothing and is named in ``errors``; the page never exceeds
+        ``limit``."""
         pools = self.pools()
         if not pools:
             return {"ok": False, "error": "no_pool_configured"}, 400
         limit = max(0, int(limit))
         offset = max(0, int(offset))
-        window = offset + limit
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
-        total = 0
-        duplicates = 0
         errors: dict[str, str] = {}
         first_error: str | None = None
         answered = False
+        truncated = False
         for pool in pools:
             client = self.pool_client(pool)
-            try:
-                body = client.search_social_profiles(q, window, 0)
-            except Exception as err:
-                errors[str(pool["id"])] = str(err)
-                if first_error is None:
-                    first_error = str(err)
+            fetched: list[dict[str, Any]] = []
+            reported_total = 0
+            failed = False
+            for page in range(_SOCIAL_SEARCH_MAX_PAGES):
+                try:
+                    body = client.search_social_profiles(
+                        q, _SOCIAL_SEARCH_PAGE, page * _SOCIAL_SEARCH_PAGE)
+                    if not isinstance(body, dict):
+                        raise ValueError("pool search returned a non-object body")
+                    raw_results = body.get("results") or []
+                    if not isinstance(raw_results, list):
+                        raise ValueError("pool search results are not a list")
+                    reported_total = int(body.get("total") or 0)
+                except Exception as err:
+                    errors[str(pool["id"])] = str(err)
+                    if first_error is None:
+                        first_error = str(err)
+                    failed = True
+                    break
+                rows = [item for item in raw_results if isinstance(item, dict)]
+                fetched.extend(rows)
+                if not rows or len(fetched) >= reported_total:
+                    break
+            if failed:
                 continue
             answered = True
-            total += int(body.get("total") or 0)
-            for item in body.get("results") or []:
-                if not isinstance(item, dict):
-                    continue
+            if len(fetched) < reported_total:
+                truncated = True
+            for item in fetched:
                 dedupe_key = str(item.get("id") or item.get("handle") or "")
                 if dedupe_key:
                     if dedupe_key in seen:
-                        duplicates += 1
                         continue
                     seen.add(dedupe_key)
                 merged.append(item)
@@ -1731,22 +1862,27 @@ class NodeService:
             return {"ok": False, "error": first_error or "search_failed", "results": []}, 502
         out: dict[str, Any] = {
             "results": merged[offset:offset + limit] if limit else [],
-            "total": max(0, total - duplicates),
+            "total": len(merged),
         }
+        if truncated:
+            out["truncated"] = True
         if errors:
             out["errors"] = errors
         return out, 200
 
+    @_social_locked
     def local_social_get_profile(self, handle: str, as_profile_key: str = "") -> tuple[dict[str, Any], int]:
         """GET /local/social/profile/<handle>: one profile by handle,
         projected by the pool for the viewer ``as_profile_key``."""
         return self._social_read(lambda c: c.get_social_profile(handle, as_profile_key))
 
+    @_social_locked
     def local_social_get_profile_by_code(self, code: str) -> tuple[dict[str, Any], int]:
         """GET /local/social/profile/code/<code>: the preview card
         for a friend code."""
         return self._social_read(lambda c: c.get_social_profile_by_code(code))
 
+    @_social_locked
     def local_social_list_friends(self, profile_key: str) -> tuple[dict[str, Any], int]:
         """GET /local/social/friends: the profile's friends /
         incoming / outgoing, cached in memory for
@@ -1766,6 +1902,7 @@ class NodeService:
             self._record_social_gate_friends(profile_key, payload)
         return payload, status
 
+    @_social_locked
     def local_social_request_friend(self, profile_key: str, target_handle: str = "",
                                     target_code: str = "") -> tuple[dict[str, Any], int]:
         """POST /local/social/friends/request: send a friend request
@@ -1780,6 +1917,7 @@ class NodeService:
             self._invalidate_social_friends_cache()
         return payload, status
 
+    @_social_locked
     def local_social_respond_friend(self, profile_key: str, friendship_id: str,
                                     action: str) -> tuple[dict[str, Any], int]:
         """POST /local/social/friends/respond: accept / decline /
@@ -1796,6 +1934,7 @@ class NodeService:
             self._invalidate_social_friends_cache()
         return payload, status
 
+    @_social_locked
     def local_social_remove_friend(self, profile_key: str, friendship_id: str) -> tuple[dict[str, Any], int]:
         """POST /local/social/friends/remove: unfriend / cancel /
         unblock (all pools must succeed-or-404, like a delete);
@@ -1813,6 +1952,7 @@ class NodeService:
             self._invalidate_social_friends_cache()
         return payload, status
 
+    @_social_locked
     def local_social_baselines(self) -> tuple[dict[str, Any], int]:
         """GET /local/social/baselines: the pool's global genre /
         obscurity baselines, cached in memory for

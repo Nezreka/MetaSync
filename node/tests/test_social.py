@@ -104,7 +104,10 @@ class FakePoolClient:
     def search_social_profiles(self, q, limit, offset):
         self._maybe_raise("search_social_profiles")
         self.searches.append((q, limit, offset))
-        return {"results": list(self.results), "total": len(self.results),
+        # Honors the window like SIN does: a page slice, with the
+        # total naming the pool's full result set for the query.
+        return {"results": [dict(r) for r in self.results[offset:offset + limit]],
+                "total": len(self.results),
                 "limit": limit, "offset": offset}
 
     def get_social_profile(self, handle, as_profile_key=""):
@@ -500,6 +503,77 @@ class TestPresenceGate(SocialCase):
         self.fire_timers()
         self.assertEqual(len(fake.presence), 1)  # never flushed
 
+    def test_gate_close_clears_even_with_a_payload_pending(self):
+        # The live row on the pool is the FIRST payload; a debounced
+        # second payload waiting in the window must not mask that
+        # something of ours is still live and needs clearing.
+        fake = self.clients["sin"]
+        self.publish(visibility="friends_only")
+        self.post_presence()
+        self.post_presence(track_title="Song Two")  # debounced, pending
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.client.post("/local/social/friends/remove",
+                         json={"profile_key": "pk-alice", "friendship_id": "f1"},
+                         headers=self.auth)
+        res = self.post_presence()
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])
+        # And the pending payload never flushes afterwards.
+        self.now[0] += 6.0
+        self.fire_timers()
+        self.assertEqual(len(fake.presence), 1)
+
+    def test_publish_tightening_visibility_clears_live_presence(self):
+        fake = self.clients["sin"]
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.publish(visibility="public")
+        self.post_presence()
+        self.assertEqual(len(fake.presence), 1)
+        # No further presence call is needed: the publish itself is
+        # where the node learns the gate closed.
+        self.publish(visibility="code_only")
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])
+
+    def test_friends_poll_that_learns_zero_clears_live_presence(self):
+        fake = self.clients["sin"]
+        self.publish(visibility="friends_only")
+        self.post_presence()
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.now[0] += 16.0  # let the friends cache expire
+        res = self.client.get("/local/social/friends?profile_key=pk-alice",
+                              headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])
+
+    def test_failed_clear_is_retried_on_the_next_trigger(self):
+        fake = self.clients["sin"]
+        fake.friends_result = {"friends": [], "incoming": [], "outgoing": []}
+        self.publish(visibility="public")
+        self.post_presence()
+        fake.errors["clear_social_presence"] = PoolError(
+            "pool SIN social presence clear failed: HTTP 503 {'error': 'unavailable'}",
+            status=503, code="unavailable")
+        self.publish(visibility="code_only")
+        self.assertEqual(fake.presence_cleared, [])  # attempted, failed
+        del fake.errors["clear_social_presence"]
+        self.publish(visibility="code_only")
+        self.assertEqual(fake.presence_cleared, ["pk-alice"])  # retried
+
+    def test_reclaim_moves_the_gate_to_the_new_profile_key(self):
+        fake = self.clients["sin"]
+        self.publish(show_now_playing=False)  # pool names it prof-1
+        signed = {"profile_id": "prof-1", "new_profile_key": "pk-alice2",
+                  "owner_public_key": "k", "signature": "s", "timestamp": 1, "nonce": "n"}
+        res = self.client.post("/local/social/profile/reclaim",
+                               json={"payload": signed}, headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        res = self.client.post("/local/social/presence",
+                               json={**PRESENCE, "profile_key": "pk-alice2"},
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.get_json()["gated"])
+        self.assertEqual(fake.presence, [])
+
     def test_gate_closing_clears_live_presence_exactly_once(self):
         fake = self.clients["sin"]
         self.publish(visibility="friends_only")
@@ -611,6 +685,18 @@ class TestSocialWriteOutcomeCodes(SocialCase):
         self.assertFalse(outcomes["other"]["ok"])
         self.assertEqual(outcomes["other"]["code"], "presence_disabled")
 
+    def test_pool_not_available_outcome_carries_a_null_code(self):
+        self.clients["other"].errors["publish_social_profile"] = PoolNotAvailable(
+            "pool OTHER has no social profiles yet", status=404)
+        res = self.client.post("/local/social/profile", json=PROFILE_BODY,
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        outcomes = {entry["pool"]: entry for entry in res.get_json()["pools"]}
+        self.assertEqual(outcomes["other"],
+                         {"pool": "other", "ok": False,
+                          "error": "pool OTHER has no social profiles yet",
+                          "code": None})
+
 
 class TestFriendsCache(SocialCase):
     def test_second_get_within_15s_hits_the_cache(self):
@@ -699,8 +785,8 @@ class TestSocialSearchMerge(SocialCase):
         self.assertEqual([r["handle"] for r in body["results"]], ["bob", "carol", "dan"])
         self.assertEqual(body["results"][0]["display_name"], "Bob")
         self.assertEqual(body["total"], 3)
-        self.assertEqual(self.clients["sin"].searches, [("o", 20, 0)])
-        self.assertEqual(self.clients["other"].searches, [("o", 20, 0)])
+        self.assertEqual(self.clients["sin"].searches, [("o", 50, 0)])
+        self.assertEqual(self.clients["other"].searches, [("o", 50, 0)])
 
     def _seed_two_pools(self):
         self.clients["sin"].results = [
@@ -720,8 +806,8 @@ class TestSocialSearchMerge(SocialCase):
         self.assertEqual([r["handle"] for r in body["results"]], ["bob"])
         # The duplicate bob is counted once in the total, not twice.
         self.assertEqual(body["total"], 3)
-        self.assertEqual(self.clients["sin"].searches, [("o", 1, 0)])
-        self.assertEqual(self.clients["other"].searches, [("o", 1, 0)])
+        self.assertEqual(self.clients["sin"].searches, [("o", 50, 0)])
+        self.assertEqual(self.clients["other"].searches, [("o", 50, 0)])
 
     def test_search_offset_pages_into_the_merged_list(self):
         self._seed_two_pools()
@@ -730,9 +816,67 @@ class TestSocialSearchMerge(SocialCase):
         body = res.get_json()
         self.assertEqual([r["handle"] for r in body["results"]], ["carol"])
         self.assertEqual(body["total"], 3)
-        # Each pool is asked for the whole window from the start.
-        self.assertEqual(self.clients["sin"].searches, [("o", 2, 0)])
-        self.assertEqual(self.clients["other"].searches, [("o", 2, 0)])
+        # Each pool is paged from the start until its total is held.
+        self.assertEqual(self.clients["sin"].searches, [("o", 50, 0)])
+        self.assertEqual(self.clients["other"].searches, [("o", 50, 0)])
+
+    def test_search_total_counts_each_profile_once_across_orderings(self):
+        # The same profiles in a different order per pool: a
+        # duplicate whose twin sits beyond a small window must
+        # still be counted once, because the node fetches whole
+        # result sets before merging.
+        self.clients["sin"].results = [
+            {"id": "prof-2", "handle": "bob", "display_name": "Bob"},
+            {"id": "prof-3", "handle": "carol", "display_name": "Carol"},
+        ]
+        self.clients["other"].results = [
+            {"id": "prof-4", "handle": "zoe", "display_name": "Zoe"},
+            {"id": "prof-3", "handle": "carol", "display_name": "Carol"},
+            {"id": "prof-2", "handle": "bob", "display_name": "Bob (copy)"},
+        ]
+        res = self.client.get("/local/social/search?q=o&limit=2&offset=0", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual([r["handle"] for r in body["results"]], ["bob", "carol"])
+        self.assertEqual(body["total"], 3)
+
+    def test_search_limit_zero_still_reports_the_true_total(self):
+        self._seed_two_pools()
+        res = self.client.get("/local/social/search?q=o&limit=0&offset=0", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["results"], [])
+        self.assertEqual(body["total"], 3)
+
+    def test_search_beyond_the_paging_cap_is_flagged_truncated(self):
+        # SIN caps offsets at 1000: a pool reporting 1500 matches
+        # can only hand over 1050. The response must say so, not
+        # present the floor as the whole count.
+        self.clients["sin"].results = [
+            {"id": f"prof-{i}", "handle": f"user{i}"} for i in range(1500)
+        ]
+        self.clients["other"].results = []
+        res = self.client.get("/local/social/search?q=o&limit=5&offset=0", headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["truncated"])
+        self.assertEqual(body["total"], 1050)
+        self.assertEqual(len(body["results"]), 5)
+
+
+class TestSocialSearchMalformed(SocialCase):
+    def test_non_object_pool_body_is_a_pool_error_not_a_crash(self):
+        self.clients["sin"].search_social_profiles = lambda q, limit, offset: None
+        res = self.client.get("/local/social/search?q=o", headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        self.assertFalse(res.get_json()["ok"])
+
+    def test_non_numeric_pool_total_is_a_pool_error_not_a_crash(self):
+        self.clients["sin"].search_social_profiles = (
+            lambda q, limit, offset: {"results": [], "total": "many"})
+        res = self.client.get("/local/social/search?q=o", headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        self.assertFalse(res.get_json()["ok"])
 
 
 class StubResponse:

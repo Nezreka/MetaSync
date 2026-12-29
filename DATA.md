@@ -1645,10 +1645,15 @@ it has itself seen: publishes carry `visibility` and
 `show_now_playing`, and every friends list it fetches carries the
 accepted-friend count. A non-public profile whose friend count the
 node does not know is asked after on demand; presence is held back
-when the count cannot be learned or is zero, a remembered payload
-whose gate has closed is dropped rather than sent, and when the
-gate closes on a profile whose presence the node already pushed,
-the node clears it once. (A node that has never seen a profile's
+when the count cannot be learned or is zero, and a remembered
+payload whose gate has closed is dropped rather than sent. When
+the node learns the gate has closed on a profile whose presence it
+already pushed — a publish that tightens visibility, a friends
+fetch that shows the count at zero, a gated call — it clears the
+pushed row then, and a failed clear is retried on the next such
+trigger; a row that is never cleared still expires server-side
+within 5 minutes and is never served to a viewer the tightened
+visibility excludes. (A node that has never seen a profile's
 publish — just after a restart, say — has nothing to gate on;
 SoulSync's gate and the server's refusal are the backstops until
 the first publish through that node re-arms its half.) The server
@@ -1704,9 +1709,12 @@ pool requests exactly as for the catalog (`social:read` /
 `social:write` scopes), fans writes out to every enabled pool with
 the catalog's per-pool outcome reporting (each outcome also carries
 the pool's own error code as data, so a partial success never hides
-a coded refusal from a pool that said no), merges multi-pool
-search into a single deduped page whose size honors the requested
-limit, with a total that counts each profile once, caches the friends list
+a coded refusal from a pool that said no), pages through each
+pool's search result set and merges them into one deduped list, so
+a search page honors the requested limit and its total counts each
+profile once (a pool reporting more matches than the search API
+can page to — offsets cap at 1000 — is flagged `truncated` in the
+response and the total is a floor), caches the friends list
 for 15 s per profile (invalidated by any friend mutation or profile
 delete), and answers `{"ok": false, "error": "no_pool_configured"}`
 when no pool is enabled — the catalog's shape. A node whose user
