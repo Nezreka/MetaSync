@@ -51,9 +51,26 @@ _PAIR = struct.Struct("<II")  # hash, offset — 8 bytes per landmark
 MIN_SCORE = 8
 MIN_MARGIN = 3
 
-# A 12 s query blob is ~6 KB; the cap leaves generous headroom for a
-# longer capture while keeping one ask from carrying a library blob.
-MAX_QUERY_LANDMARKS = 20_000
+# Ingest ceiling (M3): a 15-minute track at fp v1 density is ~55k
+# landmarks / ~440 KB of blob. The ceiling sits several times above
+# that; anything larger is not a track fingerprint, and one ingest
+# call must never be able to OOM the node.
+MAX_TRACK_LANDMARKS = 250_000
+MAX_TRACK_BLOB_BYTES = 12 + 8 * MAX_TRACK_LANDMARKS
+
+# Query ceiling at the local API boundary (M2): the matcher itself
+# never truncates (fpv1 votes over the whole query), so an absurd
+# query is refused here instead — 4 MB is ~500k landmarks, orders of
+# magnitude past any real capture (12 s is ~700).
+MAX_QUERY_BLOB_BYTES = 4_000_000
+
+# The relay protocol's per-query landmark budget (relay protocol.py
+# _MAX_LANDMARKS_B64_CHARS): the asker truncates its query blob to
+# fit before sending (M1), because an over-budget query makes the
+# relay strike the asking node's own connection.
+RELAY_MAX_LANDMARKS_B64_CHARS = 65_536
+_RELAY_MAX_BLOB_BYTES = RELAY_MAX_LANDMARKS_B64_CHARS * 3 // 4
+RELAY_MAX_QUERY_LANDMARKS = (_RELAY_MAX_BLOB_BYTES - 12) // 8
 
 
 class HearError(ValueError):
@@ -99,8 +116,10 @@ def encode_blob(hashes: list[int], offsets: list[int]) -> bytes:
 
 def blob_sha256(blob: bytes) -> str:
     """The contract digest: sha256 hex of the blob bytes. Two nodes
-    holding the same blob bytes hold the same file, which is what
-    makes this the section 6.4 witness identity."""
+    holding the same blob bytes hold the same file — the digest is
+    the ECHO check inside witness counting (same digest, however
+    many nodes report it, is one witness), never the witness key
+    itself; that is the relay-stamped answerer identity (H1)."""
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -173,7 +192,8 @@ CREATE TABLE IF NOT EXISTS blobs (
 CREATE TABLE IF NOT EXISTS index_entries (
     hash INTEGER NOT NULL,
     track_id TEXT NOT NULL,
-    offset INTEGER NOT NULL
+    offset INTEGER NOT NULL,
+    format_version INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_hear_hash ON index_entries (hash);
 CREATE INDEX IF NOT EXISTS idx_hear_track ON index_entries (track_id);
@@ -206,6 +226,15 @@ class HearStore:
         self.dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), check_same_thread=False)
         conn.executescript(_SCHEMA)
+        # Stores created before the format_version column landed on
+        # index_entries (L7: removal is scoped per version) get it
+        # in place; existing rows are all v1 by construction.
+        columns = {row[1] for row in conn.execute(
+            "PRAGMA table_info(index_entries)")}
+        if "format_version" not in columns:
+            conn.execute(
+                "ALTER TABLE index_entries ADD COLUMN"
+                " format_version INTEGER NOT NULL DEFAULT 1")
         conn.commit()
         self._conn = conn
         return conn
@@ -237,17 +266,31 @@ class HearStore:
         the identity and every index entry for that track."""
         if format_version != FORMAT_VERSION:
             raise HearError(f"unsupported format_version {format_version}")
+        if not blob_digest:
+            # The contract mandates the digest on ingest (L1): it is
+            # the witness identity other nodes count, so an ingest
+            # without one is incomplete, not merely unverifiable.
+            raise HearError("blob_digest is required")
         digest = blob_sha256(blob)
-        if blob_digest and blob_digest.lower() != digest:
+        if blob_digest.lower() != digest:
             raise HearError("blob_digest does not match the blob bytes")
+        if len(blob) > MAX_TRACK_BLOB_BYTES:
+            raise HearError(
+                f"blob is {len(blob)} bytes, over the per-track ceiling"
+                f" of {MAX_TRACK_BLOB_BYTES}")
         hashes, offsets = decode_blob(blob)
+        if len(hashes) > MAX_TRACK_LANDMARKS:
+            raise HearError(
+                f"blob carries {len(hashes)} landmarks, over the"
+                f" per-track ceiling of {MAX_TRACK_LANDMARKS}")
         with self._lock:
             conn = self._connection(create=True)
             assert conn is not None
             with conn:
                 conn.execute(
-                    "DELETE FROM index_entries WHERE track_id = ?",
-                    (track_id,))
+                    "DELETE FROM index_entries WHERE track_id = ?"
+                    " AND format_version = ?",
+                    (track_id, format_version))
                 conn.execute(
                     "INSERT OR REPLACE INTO blobs (track_id, format_version,"
                     " recording_mbid, title, artist, album, duration_s,"
@@ -258,9 +301,11 @@ class HearStore:
                      json.dumps(provider_ids or {}, sort_keys=True),
                      blob, digest, len(hashes)))
                 conn.executemany(
-                    "INSERT INTO index_entries (hash, track_id, offset)"
-                    " VALUES (?, ?, ?)",
-                    [(h, track_id, o) for h, o in zip(hashes, offsets)])
+                    "INSERT INTO index_entries"
+                    " (hash, track_id, offset, format_version)"
+                    " VALUES (?, ?, ?, ?)",
+                    [(h, track_id, o, format_version)
+                     for h, o in zip(hashes, offsets)])
         return {"track_id": track_id, "landmarks": len(hashes),
                 "blob_digest": digest}
 
@@ -275,25 +320,29 @@ class HearStore:
                     " AND format_version = ?",
                     (track_id, format_version))
                 conn.execute(
-                    "DELETE FROM index_entries WHERE track_id = ?",
-                    (track_id,))
+                    "DELETE FROM index_entries WHERE track_id = ?"
+                    " AND format_version = ?",
+                    (track_id, format_version))
             return cur.rowcount > 0
 
     # -- reads ----------------------------------------------------------
 
     def _postings(self, conn: sqlite3.Connection, h: int) -> list[tuple[str, int]]:
         return [(str(t), int(o)) for t, o in conn.execute(
-            "SELECT track_id, offset FROM index_entries WHERE hash = ?",
-            (h,))]
+            "SELECT track_id, offset FROM index_entries WHERE hash = ?"
+            " AND format_version = ?",
+            (h, FORMAT_VERSION))]
 
     def match(self, blob: bytes) -> dict[str, Any] | None:
         """Match a query blob against the index. Returns the winning
         track's identity + counts when the acceptance rule clears,
         else None. A store that was never created matches nothing
-        and stays uncreated."""
+        and stays uncreated. The matcher votes over the WHOLE query,
+        exactly as fpv1 does (M2): size is bounded at the API
+        boundary (MAX_QUERY_BLOB_BYTES), never by silently slicing
+        the query here — a slice would throw away exactly the tail
+        landmarks a late alignment lives in."""
         hashes, offsets = decode_blob(blob)
-        if len(hashes) > MAX_QUERY_LANDMARKS:
-            hashes, offsets = hashes[:MAX_QUERY_LANDMARKS], offsets[:MAX_QUERY_LANDMARKS]
         with self._lock:
             conn = self._connection(create=False)
             if conn is None:
@@ -341,45 +390,84 @@ class HearStore:
 
     def move_to(self, new_dir: str | Path) -> None:
         """Move the store file(s) to a new data folder and keep
-        serving from there. On any failure the store reopens from
-        the OLD location, so a half-finished move never loses the
-        identity metadata: the files only leave the old folder once
-        the copies in the new one are complete."""
+        serving from there.
+
+        Refused up front (M4) when the destination already holds a
+        hear store file that is not this store's own: overwriting a
+        stranger's hear.sqlite3 would destroy their fingerprint
+        data, so the move is an error, never a clobber.
+
+        Failure semantics are per file (M5), because a move is not
+        atomic: originals are unlinked only after every copy has
+        landed, and the point of no return is the FIRST successful
+        unlink. Before any unlink, a failure rolls back cleanly —
+        partial copies are removed and the store keeps serving from
+        the old folder, untouched. Once any original is gone, the
+        move is COMPLETED instead: the remaining files are copied
+        and unlinked best-effort and the store points at the new
+        folder, because the new folder is then the only complete
+        location — rolling back to a folder missing its main file
+        would reopen an empty store and orphan the data that did
+        move. (The main file is copied and unlinked first, so any
+        completed move always has it.)"""
         new_dir = Path(new_dir)
         with self._lock:
             old_dir = self.dir
             if new_dir.resolve() == old_dir.resolve():
                 return
+            suffixes = ("", "-wal", "-shm")
+            for suffix in suffixes:
+                dst = Path(str(new_dir / DB_FILENAME) + suffix)
+                src = Path(str(old_dir / DB_FILENAME) + suffix)
+                if dst.exists() and dst.resolve() != src.resolve():
+                    raise HearError(
+                        "the destination folder already holds a hear"
+                        f" store ({dst.name}); refusing to overwrite it")
             self.close()
-            moved: list[Path] = []
+            # Per-file state, updated in place as the move progresses
+            # so the failure path knows exactly how far it got:
+            # {"src", "dst", "copied", "unlinked"}.
+            files = [
+                {"src": Path(str(old_dir / DB_FILENAME) + suffix),
+                 "dst": Path(str(new_dir / DB_FILENAME) + suffix),
+                 "copied": False, "unlinked": False}
+                for suffix in suffixes
+            ]
             try:
                 new_dir.mkdir(parents=True, exist_ok=True)
-                for suffix in ("", "-wal", "-shm"):
-                    src = Path(str(old_dir / DB_FILENAME) + suffix)
-                    if src.exists():
-                        dst = Path(str(new_dir / DB_FILENAME) + suffix)
-                        shutil.copy2(src, dst)
-                        moved.append(src)
-                # Copies are complete: only now drop the originals.
-                for src in moved:
-                    src.unlink()
+                for entry in files:
+                    if entry["src"].exists():
+                        shutil.copy2(entry["src"], entry["dst"])
+                        entry["copied"] = True
+                for entry in files:
+                    if entry["copied"]:
+                        entry["src"].unlink()
+                        entry["unlinked"] = True
                 self.dir = new_dir
             except Exception:
-                # Roll back: drop any partial copies in the new
-                # folder; the originals are still in the old one
-                # (they are unlinked only after every copy landed,
-                # and a failed unlink leaves the copy AND the
-                # original — reopening prefers the old location).
-                for suffix in ("", "-wal", "-shm"):
-                    partial = Path(str(new_dir / DB_FILENAME) + suffix)
-                    original = Path(str(old_dir / DB_FILENAME) + suffix)
-                    if partial.exists() and original.exists():
-                        try:
-                            partial.unlink()
-                        except OSError:
-                            pass
-                self.dir = old_dir
-                raise
+                if not any(entry["unlinked"] for entry in files):
+                    # Nothing has left the old folder: remove the
+                    # partial copies and keep serving from there.
+                    for entry in files:
+                        if entry["copied"]:
+                            try:
+                                entry["dst"].unlink()
+                            except OSError:
+                                pass
+                    self.dir = old_dir
+                    raise
+                # Point of no return passed: complete the move.
+                for entry in files:
+                    try:
+                        if not entry["copied"] and entry["src"].exists():
+                            shutil.copy2(entry["src"], entry["dst"])
+                            entry["copied"] = True
+                        if entry["copied"] and not entry["unlinked"] \
+                                and entry["src"].exists():
+                            entry["src"].unlink()
+                    except OSError:
+                        pass
+                self.dir = new_dir
 
 
 def _identity(recording_mbid: Any, title: Any, artist: Any, album: Any,
@@ -424,12 +512,18 @@ class HearResponder:
             return []
         if not self._answering_enabled():
             return []
+        # Nodes answer asks only in formats they hold (design
+        # section 3.4): a query naming any other format version —
+        # or none — gets silence, never a v1 answer (L2).
+        if query.get("format_version") != FORMAT_VERSION:
+            return []
         if self._mode_provider is not None:
             try:
-                if str(self._mode_provider() or "") == "leech":
-                    return []
-            except Exception:  # noqa: BLE001 - a broken provider must not break answers
-                pass
+                mode = str(self._mode_provider() or "")
+            except Exception:  # noqa: BLE001 - the gate fails CLOSED (L3)
+                return []
+            if mode == "leech":
+                return []
         landmarks_b64 = query.get("landmarks_b64")
         if not isinstance(landmarks_b64, str) or not landmarks_b64:
             return []
@@ -486,18 +580,44 @@ def _identity_completeness(recording: dict[str, Any]) -> int:
     return score
 
 
-def merge_answers(answers: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Merge network answers per design section 6.4.
+def _answerer_key(answer: dict[str, Any]) -> str:
+    """Who actually answered, for witness counting (H1). The relay
+    stamps every routed answer with the authenticated node id of
+    the connection that sent it, and the node relay client threads
+    that stamp onto each batch as `relay_answerer` — an identity
+    the answerer cannot choose. A payload blob_digest is NEVER a
+    witness key on its own: digests are self-reported, and one node
+    minting fresh digests per envelope would otherwise fabricate a
+    Match alone. The digest fallback below exists only for answers
+    that never crossed a relay (local test doubles, direct calls):
+    there, one digest stands in for one answerer, which still caps
+    a single source at one counted answer per recording."""
+    stamped = answer.get("relay_answerer")
+    if isinstance(stamped, str) and stamped:
+        return f"node:{stamped}"
+    return f"digest:{answer.get('blob_digest') or ''}"
 
-    Group by recording; witnesses are DISTINCT blob digests (ten
-    copies of the same file are one witness with ten mouths); rank
-    by witness count, then match strength (best bin, then margin),
-    then identity completeness. Tiers: match = >= 2 independent
-    witnesses, likely = exactly 1, none = nothing cleared the
-    acceptance floor. Answers that do not themselves clear the
-    acceptance rule are not witnesses at all.
+
+def merge_answers(answers: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Merge network answers per design section 6.4, hardened (H1).
+
+    Group by recording. Witness counting is answerer-first: at most
+    ONE answer per answering node counts per recording (its
+    strongest), and witnesses are then the distinct blob digests
+    among those counted answers — so ten copies of the same file
+    are one witness with ten mouths, AND one node with ten
+    envelopes and ten invented digests is still one witness.
+    Identity and score are taken from the SAME answer (M6): the
+    strongest counted one — never the score from one answerer and
+    the identity from another, which let a weak grouped answer
+    poison an honest consensus's identity. Rank groups by witness
+    count, then that answer's strength, then its identity
+    completeness. Tiers: match = >= 2 independent witnesses,
+    likely = exactly 1, none = nothing cleared the acceptance
+    floor. Answers that do not themselves clear the acceptance
+    rule are not witnesses at all.
     """
-    groups: dict[str, dict[str, Any]] = {}
+    groups: dict[str, dict[str, dict[str, Any]]] = {}
     for answer in answers:
         if not isinstance(answer, dict) or answer.get("kind") != "identify":
             continue
@@ -511,43 +631,81 @@ def merge_answers(answers: Iterable[dict[str, Any]]) -> dict[str, Any]:
             continue
         if not clears_acceptance(best, second):
             continue
-        digest = str(answer.get("blob_digest") or "")
         key = recording_key(recording)
-        group = groups.setdefault(key, {
-            "recording": recording, "digests": set(), "best": 0,
-            "second_best": 0, "completeness": -1,
+        counted = groups.setdefault(key, {})
+        answerer = _answerer_key(answer)
+        current = counted.get(answerer)
+        if current is None or (best, best - second) > (
+                current["best"], current["best"] - current["second_best"]):
+            counted[answerer] = {
+                "recording": recording, "best": best, "second_best": second,
+                "blob_digest": str(answer.get("blob_digest") or ""),
+                "completeness": _identity_completeness(recording),
+            }
+    ranked_groups: list[dict[str, Any]] = []
+    for counted in groups.values():
+        if not counted:
+            continue
+        counted_answers = list(counted.values())
+        # Witnesses: distinct digests among the counted (one-per-
+        # node) answers; a counted answer with no digest stands for
+        # itself, keyed by its position so it cannot merge with or
+        # inflate another.
+        witness_keys = {
+            entry["blob_digest"] or f"undigested-{i}"
+            for i, entry in enumerate(counted_answers)
+        }
+        strongest = max(
+            counted_answers,
+            key=lambda e: (e["best"], e["best"] - e["second_best"],
+                           e["completeness"]))
+        ranked_groups.append({
+            "recording": strongest["recording"],
+            "best": strongest["best"],
+            "second_best": strongest["second_best"],
+            "blob_digest": strongest["blob_digest"] or None,
+            "completeness": strongest["completeness"],
+            "witnesses": len(witness_keys),
         })
-        if digest:
-            group["digests"].add(digest)
-        if best > group["best"]:
-            group["best"] = best
-            group["second_best"] = second
-        completeness = _identity_completeness(recording)
-        if completeness > group["completeness"]:
-            group["completeness"] = completeness
-            group["recording"] = recording
-    if not groups:
+    if not ranked_groups:
         return {"tier": "none"}
-    ranked = sorted(
-        groups.values(),
-        key=lambda g: (-len(g["digests"]), -g["best"],
+    ranked_groups.sort(
+        key=lambda g: (-g["witnesses"], -g["best"],
                        -(g["best"] - g["second_best"]), -g["completeness"]))
-    top = ranked[0]
-    witnesses = len(top["digests"])
-    if witnesses == 0:
-        # Answers cleared acceptance but carried no digest: they
-        # cannot be counted honestly, so they cannot corroborate.
-        # One undigested report is still one report.
-        witnesses = 1
+    top = ranked_groups[0]
     return {
-        "tier": "match" if witnesses >= 2 else "likely",
+        "tier": "match" if top["witnesses"] >= 2 else "likely",
         "source": "network",
         "recording": top["recording"],
         "score": top["best"],
         "margin": top["best"] - top["second_best"],
-        "witnesses": witnesses,
-        "blob_digest": sorted(top["digests"])[0] if top["digests"] else None,
+        "witnesses": top["witnesses"],
+        "blob_digest": top["blob_digest"],
     }
+
+
+def fit_query_for_relay(landmarks_b64: str) -> str | None:
+    """Fit a query blob to the relay protocol's landmark budget
+    (M1). An over-budget query is not a local error — the relay
+    strikes the ASKING node's connection for it — so the asker
+    truncates its own blob to the cap and re-encodes before
+    sending: the first RELAY_MAX_QUERY_LANDMARKS landmarks (the
+    blob is sorted by offset, so this keeps the earliest, densest
+    part of the capture; a real 12 s query is ~700 landmarks and
+    never comes near the cap). Returns None when the payload does
+    not decode at all — nothing sane can be sent then."""
+    import base64
+    if len(landmarks_b64) <= RELAY_MAX_LANDMARKS_B64_CHARS:
+        return landmarks_b64
+    try:
+        blob = base64.b64decode(landmarks_b64, validate=True)
+        hashes, offsets = decode_blob(blob)
+    except Exception:  # noqa: BLE001 - unsendable either way
+        return None
+    blob = encode_blob(
+        hashes[:RELAY_MAX_QUERY_LANDMARKS],
+        offsets[:RELAY_MAX_QUERY_LANDMARKS])
+    return base64.b64encode(blob).decode()
 
 
 class HearQuerier:
@@ -561,6 +719,10 @@ class HearQuerier:
 
     def ask(self, landmarks_b64: str, duration_s: float | None,
             window_s: float = 4.0) -> dict[str, Any]:
+        fitted = fit_query_for_relay(landmarks_b64)
+        if fitted is None:
+            return {"tier": "none", "asked_network": False}
+        landmarks_b64 = fitted
         client = None
         if self._relay_provider is not None:
             try:

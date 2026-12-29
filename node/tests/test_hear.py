@@ -194,6 +194,88 @@ class TestStoreAndMatcher(unittest.TestCase):
                 format_version=1, blob=track_blob(track),
                 blob_digest="0" * 64)
 
+    def test_match_votes_over_the_whole_query(self):
+        # M2: an alignment that lives past landmark 20,000 of the
+        # query must still match — the matcher never truncates.
+        hashes = list(range(1, 20_101))
+        offsets = list(range(20_100))
+        blob = encode_blob(hashes, offsets)
+        self.store.ingest(
+            track_id="big", recording_mbid=None, title="Big", artist="X",
+            album=None, duration_s=None, provider_ids=None,
+            format_version=1, blob=blob, blob_digest=blob_sha256(blob))
+        tail_h = hashes[20_050:]
+        tail_o = [o - 20_000 for o in offsets[20_050:]]
+        hit = self.store.match(encode_blob(tail_h, tail_o))
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["best"], 50)
+
+    def test_ingest_ceiling(self):
+        # M3: a blob over the per-track ceiling is a HearError,
+        # before anything is stored.
+        hashes = list(range(hear.MAX_TRACK_LANDMARKS + 1))
+        blob = encode_blob(hashes, hashes)
+        with self.assertRaises(HearError):
+            self.store.ingest(
+                track_id="huge", recording_mbid=None, title="H", artist="X",
+                album=None, duration_s=None, provider_ids=None,
+                format_version=1, blob=blob, blob_digest=blob_sha256(blob))
+        self.assertFalse(self.store.exists())
+
+    def test_move_refuses_to_overwrite_a_strangers_store(self):
+        # M4: a hear.sqlite3 already sitting at the destination is
+        # not ours to clobber.
+        track = VECTORS["tracks"][0]
+        self.store.ingest(
+            track_id="t1", recording_mbid=None, title="T", artist="X",
+            album=None, duration_s=None, provider_ids=None,
+            format_version=1, blob=track_blob(track),
+            blob_digest=blob_sha256(track_blob(track)))
+        new_dir = Path(self.tmp.name) / "occupied"
+        new_dir.mkdir()
+        (new_dir / hear.DB_FILENAME).write_bytes(b"someone elses store")
+        with self.assertRaises(HearError):
+            self.store.move_to(new_dir)
+        self.assertEqual((new_dir / hear.DB_FILENAME).read_bytes(),
+                         b"someone elses store")
+        hit = self.store.match(track_blob(track, shift=50))
+        self.assertIsNotNone(hit)
+        self.assertEqual(self.store.dir, Path(self.tmp.name))
+
+    def test_move_completes_once_an_original_is_gone(self):
+        # M5: the main file's original is unlinked, then the -wal
+        # unlink fails. Rolling back would reopen an empty store;
+        # the move must complete at the new folder instead.
+        from unittest import mock
+
+        track = VECTORS["tracks"][0]
+        self.store.ingest(
+            track_id="t1", recording_mbid=None, title="T", artist="X",
+            album=None, duration_s=None, provider_ids=None,
+            format_version=1, blob=track_blob(track),
+            blob_digest=blob_sha256(track_blob(track)))
+        self.store.close()
+        (Path(self.tmp.name) / "hear.sqlite3-wal").write_bytes(b"wal")
+        new_dir = Path(self.tmp.name) / "elsewhere"
+        real_unlink = Path.unlink
+        state = {"failed": False}
+
+        def flaky(self, missing_ok=False):
+            if str(self).endswith("-wal") and not state["failed"]:
+                state["failed"] = True
+                raise OSError("simulated unlink failure")
+            return real_unlink(self, missing_ok=missing_ok)
+
+        with mock.patch.object(Path, "unlink", flaky):
+            self.store.move_to(new_dir)
+        self.assertTrue(state["failed"])
+        self.assertEqual(self.store.dir, new_dir)
+        self.assertTrue((new_dir / hear.DB_FILENAME).exists())
+        self.assertFalse((Path(self.tmp.name) / hear.DB_FILENAME).exists())
+        hit = self.store.match(track_blob(track, shift=50))
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["track_id"], "t1")
+
     def test_move_to_new_folder_keeps_serving(self):
         track = VECTORS["tracks"][0]
         self.store.ingest(
@@ -218,6 +300,95 @@ def _answer(digest: str, best: int = 20, second: int = 5, **rec) -> dict:
     return {"kind": "identify", "format_version": 1,
             "recording": recording, "best": best,
             "second_best": second, "blob_digest": digest}
+
+
+def _stamped(digest: str, node: str, **kw) -> dict:
+    answer = _answer(digest, **kw)
+    answer["relay_answerer"] = node
+    return answer
+
+
+class TestMergeWitnesses(unittest.TestCase):
+    """H1: witnesses are answering NODES first, digests second. A
+    payload digest alone must never be a witness key."""
+
+    def test_one_node_many_envelopes_fake_digests_is_one_witness(self):
+        # The verified fraud: one node, three envelopes, three
+        # invented digests. Before the fix: tier match, witnesses 3.
+        merged = merge_answers([
+            _stamped("a" * 64, "node-1"),
+            _stamped("b" * 64, "node-1"),
+            _stamped("c" * 64, "node-1"),
+        ])
+        self.assertEqual(merged["tier"], "likely")
+        self.assertEqual(merged["witnesses"], 1)
+
+    def test_two_nodes_same_digest_is_an_echo(self):
+        merged = merge_answers([
+            _stamped("a" * 64, "node-1"),
+            _stamped("a" * 64, "node-2"),
+        ])
+        self.assertEqual(merged["tier"], "likely")
+        self.assertEqual(merged["witnesses"], 1)
+
+    def test_two_nodes_distinct_digests_match(self):
+        merged = merge_answers([
+            _stamped("a" * 64, "node-1"),
+            _stamped("b" * 64, "node-2"),
+        ])
+        self.assertEqual(merged["tier"], "match")
+        self.assertEqual(merged["witnesses"], 2)
+
+    def test_identity_and_score_come_from_the_same_answer(self):
+        # M6: a weak but identity-rich answer must not lend its
+        # identity to a stronger answer's score (or vice versa).
+        strong_bare = _stamped(
+            "a" * 64, "node-1", best=30, second=2,
+            title="Real Title", album=None, provider_ids={})
+        weak_rich = _stamped(
+            "b" * 64, "node-2", best=9, second=1,
+            title="Poisoned Title", album="Poison Album",
+            provider_ids={"deezer": "1", "spotify": "2"})
+        merged = merge_answers([weak_rich, strong_bare])
+        self.assertEqual(merged["tier"], "match")
+        self.assertEqual(merged["score"], 30)
+        self.assertEqual(merged["recording"]["title"], "Real Title")
+        self.assertIsNone(merged["recording"]["album"])
+
+
+class TestRouteBatchStamp(unittest.TestCase):
+    """H1, the threading: _route_batch puts the relay-stamped
+    answerer id on unsigned batches, and leaves signed metadata
+    envelopes byte-identical."""
+
+    def _client_and_state(self):
+        from metasync_node.identity import NodeIdentity
+        from metasync_node.relay import RelayClient, _QueryState
+
+        client = RelayClient(
+            NodeIdentity(key=secrets.token_hex(32)),
+            url_provider=lambda: "ws://127.0.0.1:1",
+            mode_provider=lambda: "own_library",
+            token_provider=lambda: "token")
+        return client, _QueryState(query_id="ab" * 16)
+
+    def test_hear_batch_gets_the_stamp(self):
+        client, state = self._client_and_state()
+        client._route_batch(state, {"kind": "identify", "best": 9},
+                            "node-xyz")
+        batch = state.batches.get_nowait()
+        self.assertEqual(batch["relay_answerer"], "node-xyz")
+
+    def test_signed_envelope_is_not_annotated(self):
+        client, state = self._client_and_state()
+        envelope = {"batch": {"header": {}}, "sig": "x"}
+        client._route_batch(state, envelope, "node-xyz")
+        self.assertEqual(state.batches.get_nowait(), envelope)
+
+    def test_no_stamp_no_annotation(self):
+        client, state = self._client_and_state()
+        client._route_batch(state, {"kind": "identify"}, None)
+        self.assertNotIn("relay_answerer", state.batches.get_nowait())
 
 
 class TestMerge(unittest.TestCase):
@@ -264,6 +435,26 @@ class TestResponder(unittest.TestCase):
             "landmarks_b64": b64(track_blob(track, shift=50)),
             "duration_s": 8.0,
         }
+
+    def test_silent_on_a_format_version_it_does_not_hold(self):
+        # L2: only fp v1 exists; a v2 ask gets silence, not a v1 answer.
+        on = HearResponder(lambda: self.store, lambda: True)
+        self.assertEqual(on.handle(dict(self.query, format_version=2)), [])
+        no_version = dict(self.query)
+        del no_version["format_version"]
+        self.assertEqual(on.handle(no_version), [])
+
+    def test_mode_gate_fails_closed(self):
+        # L3: a mode provider that raises must not answer.
+        def boom():
+            raise RuntimeError("settings exploded")
+
+        responder = HearResponder(lambda: self.store, lambda: True,
+                                  mode_provider=boom)
+        self.assertEqual(responder.handle(self.query), [])
+        leech = HearResponder(lambda: self.store, lambda: True,
+                              mode_provider=lambda: "leech")
+        self.assertEqual(leech.handle(self.query), [])
 
     def test_answers_only_when_enabled_and_clearing(self):
         off = HearResponder(lambda: self.store, lambda: False)
@@ -322,6 +513,21 @@ class TestQuerier(unittest.TestCase):
     def test_no_client_is_no_ask(self):
         out = HearQuerier(lambda: None).ask(b64(b"blob"), 8.0)
         self.assertEqual(out, {"tier": "none", "asked_network": False})
+
+    def test_oversize_query_is_truncated_to_the_relay_budget(self):
+        # M1: an over-budget query must never reach the relay as-is
+        # (the relay strikes the asker's own connection for it); the
+        # asker truncates and re-encodes to the protocol cap.
+        hashes = list(range(1, 20_001))
+        blob = encode_blob(hashes, hashes)
+        self.assertGreater(len(b64(blob)), hear.RELAY_MAX_LANDMARKS_B64_CHARS)
+        client = _FakeRelayClient([])
+        out = HearQuerier(lambda: client).ask(b64(blob), 8.0)
+        self.assertEqual(out["tier"], "none")
+        sent = client.calls[0][2]["payload"]["landmarks_b64"]
+        self.assertLessEqual(len(sent), hear.RELAY_MAX_LANDMARKS_B64_CHARS)
+        sent_hashes, _ = decode_blob(base64.b64decode(sent))
+        self.assertEqual(len(sent_hashes), hear.RELAY_MAX_QUERY_LANDMARKS)
 
 
 class TestLocalApi(unittest.TestCase):
@@ -394,6 +600,79 @@ class TestLocalApi(unittest.TestCase):
         self.assertFalse(self.service.hear_answering())
         self.service.store.settings["meta_answering"] = True
         self.assertTrue(self.service.hear_answering())
+
+    def test_hear_answering_does_not_reenable_metadata_answering(self):
+        # H2: the relay handler is registered when EITHER network
+        # answers; with meta off and hear on, a claims query must
+        # still get silence while an identify query is answered.
+        track = VECTORS["tracks"][0]
+        self.client.post("/local/hear/ingest",
+                         json=ingest_payload(track, "t1"),
+                         headers=self.headers)
+        self.service.store.settings["hear_answering"] = True
+        self.service.store.settings["meta_answering"] = False
+
+        class _SentinelResponder:
+            def handle(self, query):
+                return [{"batch": "sentinel"}]
+
+        self.service._meta_responder = _SentinelResponder()
+        claims = self.service._meta_query_handler(
+            {"kind": "track", "mode": "exact", "subjects": ["x"]})
+        self.assertEqual(claims, [])
+        # And with meta answering on, the same query reaches it.
+        self.service.store.settings["meta_answering"] = True
+        claims = self.service._meta_query_handler(
+            {"kind": "track", "mode": "exact", "subjects": ["x"]})
+        self.assertEqual(claims, [{"batch": "sentinel"}])
+        # The identify side answers throughout.
+        self.service.store.settings["meta_answering"] = False
+        answers = self.service._meta_query_handler({
+            "kind": "identify", "mode": "identify", "format_version": 1,
+            "landmarks_b64": b64(track_blob(track, shift=50)),
+            "duration_s": 8.0,
+        })
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0]["kind"], "identify")
+
+    def test_ingest_requires_the_digest(self):
+        # L1: the contract mandates blob_digest on ingest.
+        payload = ingest_payload(VECTORS["tracks"][0], "t1")
+        del payload["blob_digest"]
+        resp = self.client.post("/local/hear/ingest", json=payload,
+                                headers=self.headers)
+        self.assertEqual(resp.status_code, 400)
+
+    def test_format_version_is_strictly_an_int(self):
+        # L4: 1.5 and "1" are 400s, not coercions.
+        for bad in (1.5, "1", True):
+            payload = ingest_payload(VECTORS["tracks"][0], "t1",
+                                     format_version=bad)
+            resp = self.client.post("/local/hear/ingest", json=payload,
+                                    headers=self.headers)
+            self.assertEqual(resp.status_code, 400, bad)
+            resp = self.client.post(
+                "/local/hear/remove",
+                json={"track_id": "t1", "format_version": bad},
+                headers=self.headers)
+            self.assertEqual(resp.status_code, 400, bad)
+
+    def test_remove_with_the_wrong_version_keeps_the_index(self):
+        # L7: removal is scoped to the requested format version —
+        # blob AND index entries.
+        track = VECTORS["tracks"][0]
+        self.client.post("/local/hear/ingest",
+                         json=ingest_payload(track, "t1"),
+                         headers=self.headers)
+        out = self.service.hear_remove(
+            {"track_id": "t1", "format_version": 2})
+        self.assertFalse(out["removed"])
+        found = self.client.post(
+            "/local/hear/identify",
+            json={"landmarks_b64": b64(track_blob(track, shift=50)),
+                  "duration_s": 8.0, "network": False},
+            headers=self.headers).get_json()
+        self.assertEqual(found["tier"], "match")
 
     def test_bad_ingest_is_400(self):
         resp = self.client.post("/local/hear/ingest",

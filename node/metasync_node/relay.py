@@ -1344,10 +1344,11 @@ class RelayClient:
             # forwarding envelope ({forward, envelope}), as-is.
             envelopes = [msg["batch"]]
         stamp = msg.get("stamp")
+        stamp_from = stamp.get("from") if isinstance(stamp, dict) else None
         for envelope in envelopes:
             if not self._stamp_matches(stamp, envelope):
                 continue
-            self._route_batch(state, envelope)
+            self._route_batch(state, envelope, stamp_from)
 
     @staticmethod
     def _is_forwarding_envelope(envelope: dict[str, Any]) -> bool:
@@ -1456,7 +1457,22 @@ class RelayClient:
             return []
         return [b for b in batches if isinstance(b, dict)]
 
-    def _route_batch(self, state: _QueryState, batch: dict[str, Any]) -> None:
+    def _route_batch(self, state: _QueryState, batch: dict[str, Any],
+                     stamp_from: Any = None) -> None:
+        # The relay-stamped answerer identity rides along to the
+        # consumer on Hear identify answers (H1): an identify
+        # answer is a plain dict whose payload fields are all
+        # self-reported, so the merge counts witnesses by this
+        # stamped node id — the one identity in the answer the
+        # answerer did not get to choose. Everything else passes
+        # byte-identical: signed metadata envelopes' shape is
+        # canonical (digests and signatures cover it) and their
+        # origin identity already travels inside, verified by
+        # admission. A shallow copy is annotated, never the
+        # received dict itself.
+        if isinstance(stamp_from, str) and stamp_from \
+                and batch.get("kind") == "identify":
+            batch = {**batch, "relay_answerer": stamp_from}
         # Each envelope is charged its OWN serialized size (MF-2):
         # charging the whole frame per envelope made packed answers
         # (many envelopes, one frame) blow the byte cap on phantom

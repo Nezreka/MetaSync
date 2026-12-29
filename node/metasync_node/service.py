@@ -27,6 +27,7 @@ from . import __version__
 from .config import Config
 from .hear import HearError, HearQuerier, HearResponder, HearStore
 from .hear import FORMAT_VERSION as HEAR_FORMAT_VERSION
+from .hear import MAX_QUERY_BLOB_BYTES as HEAR_MAX_QUERY_BLOB_BYTES
 from .identity import NodeIdentity, load_or_create_identity, token_for_week
 from .meta import merge as meta_merge
 from .meta.builder import BuildStopped, LibraryBuilder
@@ -294,6 +295,11 @@ class NodeService:
         self._hear_store: HearStore | None = None
         self._hear_responder: HearResponder | None = None
         self._hear_querier: HearQuerier | None = None
+        # Serializes a folder change end to end (L6): the store move
+        # and the hear_data_dir settings write are one operation, so
+        # two racing changes cannot persist folder A while the store
+        # serves folder B.
+        self._hear_dir_lock = threading.Lock()
         # Lazy construction of the store/responder happens under
         # this lock (a scheduler tick and a UI request must not race
         # two stores into being). It is NOT _meta_lock: that one is
@@ -1598,6 +1604,19 @@ class NodeService:
             "answering_enabled": self.hear_answering(),
         }
 
+    @staticmethod
+    def _hear_format_version(payload: dict[str, Any]) -> int:
+        """The payload's format_version, strictly (L4): absent means
+        the current version; anything present must be a real int —
+        a string or a float is a 400, never a silent coercion
+        (1.5 must not become 1)."""
+        if "format_version" not in payload or payload["format_version"] is None:
+            return HEAR_FORMAT_VERSION
+        value = payload["format_version"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise HearError("format_version must be an integer")
+        return value
+
     def hear_ingest(self, payload: Any) -> dict[str, Any]:
         """POST /local/hear/ingest: one track's fp v1 blob + identity
         from SoulSync. Idempotent per (track_id, format_version)."""
@@ -1637,8 +1656,7 @@ class NodeService:
             album=(str(payload["album"]) if payload.get("album") else None),
             duration_s=duration,
             provider_ids=provider_ids,
-            format_version=int(payload.get("format_version")
-                               or HEAR_FORMAT_VERSION),
+            format_version=self._hear_format_version(payload),
             blob=blob,
             blob_digest=str(payload.get("blob_digest") or ""))
         return {"ok": True, **out}
@@ -1651,8 +1669,7 @@ class NodeService:
         if not isinstance(track_id, str) or not track_id.strip():
             raise HearError("track_id is required")
         removed = self._hear_store_obj().remove(
-            track_id.strip(),
-            int(payload.get("format_version") or HEAR_FORMAT_VERSION))
+            track_id.strip(), self._hear_format_version(payload))
         return {"ok": True, "removed": removed}
 
     def hear_config(self, payload: Any) -> dict[str, Any]:
@@ -1680,12 +1697,15 @@ class NodeService:
         state dir), which is also a move."""
         new_dir = Path(raw.strip()) if raw and raw.strip() else self.store.dir
         store = self._hear_store_obj()
-        store.move_to(new_dir)
-        if new_dir == self.store.dir:
-            self.store.settings.pop("hear_data_dir", None)
-        else:
-            self.store.settings["hear_data_dir"] = str(new_dir)
-        self.store.save_settings()
+        # Move + settings write under one lock (L6), so the folder
+        # the settings name is always the folder the store serves.
+        with self._hear_dir_lock:
+            store.move_to(new_dir)
+            if new_dir == self.store.dir:
+                self.store.settings.pop("hear_data_dir", None)
+            else:
+                self.store.settings["hear_data_dir"] = str(new_dir)
+            self.store.save_settings()
         return self.hear_status()
 
     def hear_identify(self, payload: Any) -> dict[str, Any]:
@@ -1702,6 +1722,14 @@ class NodeService:
             blob = base64.b64decode(landmarks_b64, validate=True)
         except Exception as err:  # noqa: BLE001
             raise HearError("landmarks_b64 is not valid base64") from err
+        if len(blob) > HEAR_MAX_QUERY_BLOB_BYTES:
+            # The size boundary for queries lives HERE, at the API
+            # (M2): the matcher votes over the whole query exactly
+            # as fpv1 does, so an absurd query is refused, never
+            # silently truncated.
+            raise HearError(
+                f"query blob is {len(blob)} bytes, over the"
+                f" {HEAR_MAX_QUERY_BLOB_BYTES}-byte ceiling")
         hit = self._hear_store_obj().match(blob)
         if hit is not None:
             return {
@@ -1716,10 +1744,13 @@ class NodeService:
                 "blob_digest": hit["blob_digest"],
             }
         if payload.get("network"):
-            # The asking side's explicit network-ask setting lives in
-            # SoulSync (design section 7): it gates whether `network`
-            # arrives true at all. Here, a true value plus a live
-            # relay client is the whole gate.
+            # L5, the contract's enforcement split, stated plainly:
+            # the asking side's explicit network-ask setting is
+            # SOULSYNC's, and SoulSync enforces it — it decides
+            # whether `network` ever arrives true. The node does not
+            # second-guess it with a duplicate setting of its own;
+            # here, a true value plus a live relay client is the
+            # whole gate, by design.
             merged = self._hear_querier_obj().ask(
                 landmarks_b64, payload.get("duration_s"))
             if merged.get("tier") in ("match", "likely"):
@@ -1819,11 +1850,17 @@ class NodeService:
 
     def _meta_query_handler(self, query: dict[str, Any]) -> list[dict[str, Any]]:
         # The one relay query handler: identify asks go to the Hear
-        # responder (gated on hear_answering), everything else to the
-        # metadata responder (gated on meta_answering, in
-        # sync_relay_client's registration and the responder itself).
+        # responder (gated on hear_answering), everything else to
+        # the metadata responder. The handler is REGISTERED while
+        # either network is answering (sync_relay_client), so each
+        # side must gate ITSELF here (H2): the metadata responder
+        # has no meta_answering self-check, and without this gate,
+        # turning Hear answering on would silently re-enable
+        # metadata answering against an explicit off.
         if isinstance(query, dict) and query.get("kind") == "identify":
             return self._hear_responder_obj().handle(query)
+        if not self.meta_answering():
+            return []
         return self._meta_responder_obj().handle(query)
 
     def _meta_builder(self, live_gate: bool = False) -> LibraryBuilder:
