@@ -191,11 +191,15 @@ class HearActivity:
 
     def record(self, kind: str, **fields: Any) -> None:
         try:
-            event: dict[str, Any] = {"kind": str(kind), "at": time.time()}
+            event: dict[str, Any] = {"kind": str(kind)}
             for key, value in fields.items():
                 if value is not None:
                     event[key] = value
             with self._lock:
+                # The timestamp is taken inside the lock so it is
+                # in append order: the pace prune reads the ingest
+                # timestamps oldest-first and assumes they ascend.
+                event["at"] = time.time()
                 self._events.append(event)
                 if kind == "ingest":
                     self._ingest_times.append(event["at"])
