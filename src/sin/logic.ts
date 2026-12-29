@@ -709,6 +709,25 @@ export class RequestRateLimiter {
       now,
     );
   }
+
+  allowSocialWrite(bucket: string, now: Date): boolean {
+    return this.allow("social-write", bucket, 60_000, 30, now);
+  }
+  allowSocialPresence(bucket: string, now: Date): boolean {
+    return this.allow("social-presence", bucket, 60_000, 60, now);
+  }
+  allowSocialRead(bucket: string, now: Date): boolean {
+    return this.allow("social-read", bucket, 60_000, 120, now);
+  }
+  allowSocialCodeLookup(bucket: string, now: Date): boolean {
+    return this.allow("social-code-lookup", bucket, 60_000, 15, now);
+  }
+  allowFriendRequest(bucket: string, now: Date): boolean {
+    return this.allow("friend-request", bucket, HOUR_MS, 20, now);
+  }
+  allowSocialReclaim(bucket: string, now: Date): boolean {
+    return this.allow("social-reclaim", bucket, HOUR_MS, 10, now);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1491,6 +1510,8 @@ export const USER_TOKEN_SCOPES = [
   "meta:read",
   "catalog:read",
   "catalog:publish",
+  "social:read",
+  "social:write",
 ] as const;
 
 /** Scopes the official MetaSync receives when it exchanges its admin
@@ -2513,3 +2534,327 @@ export function networkTopTrackItems(
  *  receive reports (REPORT_TOKEN_RETENTION_WEEKS), everything at or above
  *  k is already in `aggregates`, and the below-k remainder has no use. */
 export const COUNT_RETENTION_WEEKS = REPORT_TOKEN_RETENTION_WEEKS;
+
+/* ------------------------------------------------------------------ */
+/* Social profiles (MetaSync Social v2, migration 0016)                */
+/* ------------------------------------------------------------------ */
+
+export const MAX_SOCIAL_PROFILE_BODY_BYTES = 128 * 1024;
+export const SOCIAL_PROFILE_LIMIT = 10;
+export const SOCIAL_STALE_DAYS = 90;
+export const PRESENCE_TTL_SECONDS = 300;
+export const HANDLE_HOLD_DAYS = 90;
+export const MAX_FRIENDS = 250;
+export const MAX_PENDING_OUTGOING = 50;
+export const MAX_SOCIAL_PRESENCE_BODY_BYTES = 4 * 1024;
+
+export const RESERVED_HANDLES = new Set([
+  "admin","administrator","soulsync","metasync","sin","ssync","support","help","official","staff","mod","moderator","system","root","api","connect","discover","social","friends","explore","about","privacy","terms",
+]);
+
+export const SOCIAL_HANDLE_PATTERN = /^[a-z0-9][a-z0-9._-]{2,23}$/;
+export const SOCIAL_VISIBILITIES = ["public", "code_only", "friends_only"] as const;
+export type SocialVisibility = (typeof SOCIAL_VISIBILITIES)[number];
+
+export interface SocialOwnerProof { timestamp: number; signature: string; }
+
+export interface SocialProfilePublishInput {
+  handle: string;
+  display_name: string;
+  bio: string;
+  avatar_data_url: string;
+  avatar_color: string;
+  visibility: SocialVisibility;
+  show_now_playing: boolean;
+  show_top_plays: boolean;
+  show_playlists: boolean;
+  owner_public_key: string;
+  owner_proof?: SocialOwnerProof;
+  stats_snapshot: Record<string, unknown>;
+  playlist_entry_keys: string[];
+}
+
+export type SocialValidationResult =
+  | { ok: true; value: SocialProfilePublishInput }
+  | { ok: false; errors: string[] };
+
+function isBool(v: unknown): v is boolean { return typeof v === "boolean"; }
+
+function validateStatsPeriod(raw: unknown, path: string, maxTracks: number, errors: string[]): void {
+  if (!isPlainObject(raw)) { errors.push(`${path} must be an object`); return; }
+  const allowed = ["minutes","play_count","unique_artists","top_artists","top_tracks","top_genres"];
+  for (const k of Object.keys(raw)) if (!allowed.includes(k)) errors.push(`${path} has unknown field: ${k}`);
+  for (const f of ["minutes","play_count","unique_artists"] as const) {
+    if (raw[f] !== undefined && (typeof raw[f] !== "number" || !Number.isInteger(raw[f]) || (raw[f] as number) < 0 || (raw[f] as number) > 100_000_000)) errors.push(`${path}.${f} must be a non-negative integer`);
+  }
+  if (raw.top_artists !== undefined) {
+    if (!Array.isArray(raw.top_artists) || raw.top_artists.length > 25) errors.push(`${path}.top_artists must be an array of at most 25`);
+    else raw.top_artists.forEach((a, i) => {
+      const p = `${path}.top_artists[${i}]`;
+      if (!isPlainObject(a)) { errors.push(`${p} must be an object`); return; }
+      for (const k of Object.keys(a)) if (!["mbid","name","play_count","genres"].includes(k)) errors.push(`${p} has unknown field: ${k}`);
+      if (!isNonBlankString(a.name, 512)) errors.push(`${p}.name must be a non-empty string`);
+      if (a.mbid !== undefined && !isStringWithin(a.mbid, 64)) errors.push(`${p}.mbid must be a string of at most 64 chars`);
+      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+      if (a.genres !== undefined && (!Array.isArray(a.genres) || a.genres.length > 5 || !a.genres.every((g) => isStringWithin(g, 100)))) errors.push(`${p}.genres must be an array of at most 5 short strings`);
+    });
+  }
+  if (raw.top_tracks !== undefined) {
+    if (!Array.isArray(raw.top_tracks) || raw.top_tracks.length > maxTracks) errors.push(`${path}.top_tracks must be an array of at most ${maxTracks}`);
+    else raw.top_tracks.forEach((t, i) => {
+      const p = `${path}.top_tracks[${i}]`;
+      if (!isPlainObject(t)) { errors.push(`${p} must be an object`); return; }
+      for (const k of Object.keys(t)) if (!["recording_mbid","release_group_mbid","title","artist","album","duration_ms","play_count"].includes(k)) errors.push(`${p} has unknown field: ${k}`);
+      if (!isNonBlankString(t.title, 512)) errors.push(`${p}.title must be a non-empty string`);
+      if (!isNonBlankString(t.artist, 512)) errors.push(`${p}.artist must be a non-empty string`);
+      if (t.album !== undefined && !isStringWithin(t.album, 512)) errors.push(`${p}.album must be a string of at most 512 chars`);
+      if (t.recording_mbid !== undefined && !isStringWithin(t.recording_mbid, 64)) errors.push(`${p}.recording_mbid must be a string of at most 64 chars`);
+      if (t.release_group_mbid !== undefined && !isStringWithin(t.release_group_mbid, 64)) errors.push(`${p}.release_group_mbid must be a string of at most 64 chars`);
+      if (t.duration_ms !== undefined && (typeof t.duration_ms !== "number" || !Number.isInteger(t.duration_ms) || t.duration_ms < 0)) errors.push(`${p}.duration_ms must be a non-negative integer`);
+      if (typeof t.play_count !== "number" || !Number.isInteger(t.play_count) || t.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+    });
+  }
+  if (raw.top_genres !== undefined) {
+    if (!Array.isArray(raw.top_genres) || raw.top_genres.length > 20) errors.push(`${path}.top_genres must be an array of at most 20`);
+    else raw.top_genres.forEach((g, i) => {
+      const p = `${path}.top_genres[${i}]`;
+      if (!isPlainObject(g)) { errors.push(`${p} must be an object`); return; }
+      for (const k of Object.keys(g)) if (!["name","share"].includes(k)) errors.push(`${p} has unknown field: ${k}`);
+      if (!isNonBlankString(g.name, 100)) errors.push(`${p}.name must be a non-empty string`);
+      if (typeof g.share !== "number" || !Number.isFinite(g.share) || g.share < 0 || g.share > 1) errors.push(`${p}.share must be a number between 0 and 1`);
+    });
+  }
+}
+
+export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<string, unknown> | null {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) { errors.push("stats_snapshot must be an object"); return null; }
+  const allowed = ["period_30d","period_6m","top_albums","obscurity_score","computed_at"];
+  for (const k of Object.keys(raw)) if (!allowed.includes(k)) errors.push(`stats_snapshot has unknown field: ${k}`);
+  if (raw.period_30d !== undefined) validateStatsPeriod(raw.period_30d, "stats_snapshot.period_30d", 100, errors);
+  if (raw.period_6m !== undefined) validateStatsPeriod(raw.period_6m, "stats_snapshot.period_6m", 50, errors);
+  if (raw.top_albums !== undefined) {
+    if (!Array.isArray(raw.top_albums) || raw.top_albums.length > 12) errors.push("stats_snapshot.top_albums must be an array of at most 12");
+    else raw.top_albums.forEach((a, i) => {
+      const p = `stats_snapshot.top_albums[${i}]`;
+      if (!isPlainObject(a)) { errors.push(`${p} must be an object`); return; }
+      for (const k of Object.keys(a)) if (!["release_group_mbid","title","artist","play_count"].includes(k)) errors.push(`${p} has unknown field: ${k}`);
+      if (!isNonBlankString(a.title, 512)) errors.push(`${p}.title must be a non-empty string`);
+      if (!isNonBlankString(a.artist, 512)) errors.push(`${p}.artist must be a non-empty string`);
+      if (a.release_group_mbid !== undefined && !isStringWithin(a.release_group_mbid, 64)) errors.push(`${p}.release_group_mbid must be a string of at most 64 chars`);
+      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+    });
+  }
+  if (raw.obscurity_score !== undefined && (typeof raw.obscurity_score !== "number" || !Number.isFinite(raw.obscurity_score) || raw.obscurity_score < 0 || raw.obscurity_score > 100)) errors.push("stats_snapshot.obscurity_score must be a number between 0 and 100");
+  if (raw.computed_at !== undefined && (typeof raw.computed_at !== "string" || Number.isNaN(Date.parse(raw.computed_at)))) errors.push("stats_snapshot.computed_at must be an ISO-8601 string");
+  return raw as Record<string, unknown>;
+}
+
+const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
+
+export function validateSocialProfilePublish(input: unknown): SocialValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  for (const k of Object.keys(input)) if (!SOCIAL_PROFILE_FIELDS.includes(k)) errors.push(`unknown field: ${k}`);
+
+  let handle = "";
+  if (typeof input.handle !== "string") errors.push("handle must be a string");
+  else {
+    handle = input.handle.trim().toLowerCase();
+    if (!SOCIAL_HANDLE_PATTERN.test(handle)) errors.push("handle must match ^[a-z0-9][a-z0-9._-]{2,23}$");
+    else if (handle.includes("..") || handle.includes("--")) errors.push("handle must not contain consecutive .. or --");
+    else if (RESERVED_HANDLES.has(handle)) errors.push("handle is reserved");
+  }
+  if (!isNonBlankString(input.display_name, 64)) errors.push("display_name must be a non-empty string of at most 64 chars");
+  if (input.bio !== undefined && !isStringWithin(input.bio, 280)) errors.push("bio must be a string of at most 280 chars");
+  let avatar = "";
+  if (input.avatar_data_url !== undefined && input.avatar_data_url !== "") {
+    if (typeof input.avatar_data_url !== "string" || !input.avatar_data_url.startsWith("data:image/webp;base64,")) errors.push("avatar_data_url must be a data:image/webp;base64 URL");
+    else {
+      const b64 = input.avatar_data_url.slice("data:image/webp;base64,".length);
+      // Strict base64 check via round-trip
+      let decoded: Buffer | null = null;
+      try { decoded = Buffer.from(b64, "base64"); } catch { decoded = null; }
+      if (!decoded || decoded.toString("base64") !== b64.replace(/\s/g, "")) errors.push("avatar_data_url must carry valid base64");
+      else if (decoded.length > 24 * 1024) errors.push("avatar_data_url must decode to at most 24 KB");
+      else avatar = input.avatar_data_url;
+    }
+  }
+  if (input.avatar_color !== undefined && !isStringWithin(input.avatar_color, 32)) errors.push("avatar_color must be a string of at most 32 chars");
+  let visibility: SocialVisibility = "code_only";
+  if (input.visibility !== undefined) {
+    if (!(SOCIAL_VISIBILITIES as readonly string[]).includes(input.visibility as string)) errors.push("visibility must be one of: public, code_only, friends_only");
+    else visibility = input.visibility as SocialVisibility;
+  }
+  for (const f of ["show_now_playing","show_top_plays","show_playlists"] as const) {
+    if (input[f] !== undefined && !isBool(input[f])) errors.push(`${f} must be a boolean`);
+  }
+  if (typeof input.owner_public_key !== "string" || !decodeBase64Url(input.owner_public_key, 32)) errors.push("owner_public_key must be a base64url 32-byte Ed25519 public key");
+  let ownerProof: SocialOwnerProof | undefined;
+  if (input.owner_proof !== undefined) {
+    if (!isPlainObject(input.owner_proof)) errors.push("owner_proof must be an object");
+    else {
+      for (const k of Object.keys(input.owner_proof)) if (!["timestamp","signature"].includes(k)) errors.push(`owner_proof has unknown field: ${k}`);
+      if (typeof input.owner_proof.timestamp !== "number" || !Number.isSafeInteger(input.owner_proof.timestamp)) errors.push("owner_proof.timestamp must be an integer (unix seconds)");
+      if (typeof input.owner_proof.signature !== "string" || !decodeBase64Url(input.owner_proof.signature, 64)) errors.push("owner_proof.signature must be a base64url 64-byte signature");
+      if (errors.length === 0) ownerProof = { timestamp: input.owner_proof.timestamp as number, signature: input.owner_proof.signature as string };
+    }
+  }
+  const stats = validateStatsSnapshot(input.stats_snapshot, errors) ?? {};
+  let playlistKeys: string[] = [];
+  if (input.playlist_entry_keys !== undefined) {
+    if (!Array.isArray(input.playlist_entry_keys)) errors.push("playlist_entry_keys must be an array");
+    else if (input.playlist_entry_keys.length > 25) errors.push("playlist_entry_keys exceeds max of 25");
+    else {
+      for (const [i, k] of input.playlist_entry_keys.entries()) {
+        if (typeof k !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(k)) errors.push(`playlist_entry_keys[${i}] must be a string matching the catalog entry key pattern`);
+        else playlistKeys.push(k);
+      }
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    handle,
+    display_name: input.display_name as string,
+    bio: (input.bio as string | undefined) ?? "",
+    avatar_data_url: avatar,
+    avatar_color: (input.avatar_color as string | undefined) ?? "",
+    visibility,
+    show_now_playing: (input.show_now_playing as boolean | undefined) ?? false,
+    show_top_plays: (input.show_top_plays as boolean | undefined) ?? true,
+    show_playlists: (input.show_playlists as boolean | undefined) ?? true,
+    owner_public_key: input.owner_public_key as string,
+    ...(ownerProof ? { owner_proof: ownerProof } : {}),
+    stats_snapshot: stats,
+    playlist_entry_keys: playlistKeys,
+  }};
+}
+
+export interface SocialPresenceInput {
+  track_title: string; artist_name: string; album_name: string;
+  recording_mbid: string; release_group_mbid: string;
+  duration_ms: number; position_ms: number; paused: boolean;
+}
+export type SocialPresenceValidationResult = { ok: true; value: SocialPresenceInput } | { ok: false; errors: string[] };
+
+export function validateSocialPresence(input: unknown): SocialPresenceValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  const allowed = ["track_title","artist_name","album_name","recording_mbid","release_group_mbid","duration_ms","position_ms","paused"];
+  for (const k of Object.keys(input)) if (!allowed.includes(k)) errors.push(`unknown field: ${k}`);
+  if (!isNonBlankString(input.track_title, 200)) errors.push("track_title must be a non-empty string of at most 200 chars");
+  if (!isNonBlankString(input.artist_name, 200)) errors.push("artist_name must be a non-empty string of at most 200 chars");
+  if (input.album_name !== undefined && !isStringWithin(input.album_name, 200)) errors.push("album_name must be a string of at most 200 chars");
+  if (input.recording_mbid !== undefined && !isStringWithin(input.recording_mbid, 64)) errors.push("recording_mbid must be a string of at most 64 chars");
+  if (input.release_group_mbid !== undefined && !isStringWithin(input.release_group_mbid, 64)) errors.push("release_group_mbid must be a string of at most 64 chars");
+  for (const f of ["duration_ms","position_ms"] as const) {
+    if (input[f] !== undefined && (typeof input[f] !== "number" || !Number.isInteger(input[f]) || (input[f] as number) < 0)) errors.push(`${f} must be a non-negative integer`);
+  }
+  if (input.paused !== undefined && !isBool(input.paused)) errors.push("paused must be a boolean");
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    track_title: input.track_title as string,
+    artist_name: input.artist_name as string,
+    album_name: (input.album_name as string | undefined) ?? "",
+    recording_mbid: (input.recording_mbid as string | undefined) ?? "",
+    release_group_mbid: (input.release_group_mbid as string | undefined) ?? "",
+    duration_ms: (input.duration_ms as number | undefined) ?? 0,
+    position_ms: (input.position_ms as number | undefined) ?? 0,
+    paused: (input.paused as boolean | undefined) ?? false,
+  }};
+}
+
+export function validateSocialBaselines(input: unknown): { ok: true; value: { week: string; genre_shares: Record<string, number>; obscurity_bands: Record<string, number> } } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  for (const k of Object.keys(input)) if (!["week","genre_shares","obscurity_bands"].includes(k)) errors.push(`unknown field: ${k}`);
+  if (!isIsoWeekString(input.week)) errors.push("week must be an ISO week string like 2026-W43");
+  const checkMap = (v: unknown, name: string, maxVal: number | null) => {
+    if (!isPlainObject(v)) { errors.push(`${name} must be an object`); return; }
+    const entries = Object.entries(v);
+    if (entries.length > 200) errors.push(`${name} exceeds max of 200 entries`);
+    for (const [k, val] of entries) {
+      if (k.length === 0 || k.length > 100 || hasUnsafeStringChars(k)) errors.push(`${name} has an invalid key`);
+      if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || (maxVal !== null && val > maxVal)) errors.push(`${name}.${k} must be a finite number${maxVal !== null ? ` between 0 and ${maxVal}` : " >= 0"}`);
+    }
+  };
+  checkMap(input.genre_shares, "genre_shares", 1);
+  checkMap(input.obscurity_bands, "obscurity_bands", null);
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { week: input.week as string, genre_shares: input.genre_shares as Record<string, number>, obscurity_bands: input.obscurity_bands as Record<string, number> } };
+}
+
+export function socialSearchText(handle: string, displayName: string): string {
+  return `${handle} ${displayName}`.toLowerCase();
+}
+
+/* Projection */
+
+export interface SocialProfileRowLike {
+  id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
+  handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string;
+  visibility: string; friendCode: string;
+  showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
+  ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[];
+  createdAt: Date; updatedAt: Date;
+}
+export interface SocialPresenceRowLike {
+  profileId: string; trackTitle: string; artistName: string; albumName: string;
+  recordingMbid: string; releaseGroupMbid: string; durationMs: number; positionMs: number; paused: boolean; updatedAt: Date;
+}
+export interface SocialViewerContext {
+  isOwner?: boolean; isFriend?: boolean; previewOnly?: boolean;
+  presence?: SocialPresenceRowLike | null;
+  playlists?: unknown[];
+  now?: Date;
+}
+
+export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialViewerContext): Record<string, unknown> | null {
+  const nodeFingerprint = (row.publisherNodeId ?? "").slice(0, 12);
+  const base: Record<string, unknown> = {
+    id: row.id, handle: row.handle, display_name: row.displayName, bio: row.bio,
+    avatar_data_url: row.avatarDataUrl, avatar_color: row.avatarColor,
+    visibility: row.visibility, node_fingerprint: nodeFingerprint,
+  };
+  if (viewer.isOwner) {
+    return {
+      ...base,
+      profile_key: row.profileKey,
+      friend_code: row.friendCode,
+      owner_public_key: row.ownerPublicKey,
+      show_now_playing: row.showNowPlaying, show_top_plays: row.showTopPlays, show_playlists: row.showPlaylists,
+      stats_snapshot: row.statsSnapshot ?? {},
+      playlist_entry_keys: row.playlistEntryKeys ?? [],
+      playlists: viewer.playlists ?? [],
+      ...(freshPresence(row, viewer) ? { presence: freshPresence(row, viewer) } : {}),
+      created_at: row.createdAt.toISOString(), updated_at: row.updatedAt.toISOString(),
+    };
+  }
+  if (viewer.previewOnly) return base;
+  const isFriend = !!viewer.isFriend;
+  if (!isFriend) {
+    if (row.visibility === "friends_only") return null;
+    if (row.visibility === "code_only") return base;
+  }
+  // public (any viewer) or any visibility for an accepted friend
+  const out: Record<string, unknown> = { ...base };
+  if (row.showTopPlays) out.stats_snapshot = row.statsSnapshot ?? {};
+  const p = freshPresence(row, viewer);
+  if (p) out.presence = p;
+  if (row.showPlaylists) out.playlists = viewer.playlists ?? [];
+  out.updated_at = row.updatedAt.toISOString();
+  return out;
+}
+
+function freshPresence(row: SocialProfileRowLike, viewer: SocialViewerContext): Record<string, unknown> | null {
+  if (!row.showNowPlaying || !viewer.presence) return null;
+  const now = viewer.now ?? new Date();
+  if (now.getTime() - viewer.presence.updatedAt.getTime() >= PRESENCE_TTL_SECONDS * 1000) return null;
+  const pr = viewer.presence;
+  return {
+    track_title: pr.trackTitle, artist_name: pr.artistName, album_name: pr.albumName,
+    recording_mbid: pr.recordingMbid, release_group_mbid: pr.releaseGroupMbid,
+    duration_ms: pr.durationMs, position_ms: pr.positionMs, paused: pr.paused,
+    updated_at: pr.updatedAt.toISOString(),
+  };
+}

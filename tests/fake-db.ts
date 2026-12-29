@@ -40,6 +40,12 @@ import {
   reportPopulations as populationsTable,
   reportTokens as reportTokensTable,
   sinRequestNonces as noncesTable,
+  socialBaselines as socialBaselinesTable,
+  socialFriendships as socialFriendshipsTable,
+  socialHandleHolds as socialHoldsTable,
+  socialPresence as socialPresenceTable,
+  socialProfiles as socialProfilesTable,
+  socialRequestNonces as socialNoncesTable,
 } from "../src/sin/schema.ts";
 
 /** Collect the Param values of a drizzle SQL condition, in order. */
@@ -153,6 +159,31 @@ export interface CatalogRow {
   shareUrl: string;
   publishedAt: Date;
   updatedAt: Date;
+}
+
+export interface SocialProfileRow {
+  id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
+  handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string;
+  visibility: string; friendCode: string; showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
+  ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[]; searchText: string;
+  createdAt: Date; updatedAt: Date;
+}
+export interface SocialHoldRow { handle: string; ownerPublicKey: string; releasedAt: Date; expiresAt: Date; }
+export interface SocialPresenceRow {
+  profileId: string; trackTitle: string; artistName: string; albumName: string; recordingMbid: string; releaseGroupMbid: string;
+  durationMs: number; positionMs: number; paused: boolean; updatedAt: Date;
+}
+export interface SocialFriendshipRow {
+  id: string; lowProfileId: string; highProfileId: string; requesterId: string; status: string; blockedById: string | null;
+  createdAt: Date; updatedAt: Date;
+}
+export interface SocialBaselineRow { key: string; week: string; genreShares: unknown; obscurityBands: unknown; updatedAt: Date; }
+export interface SocialNonceRow { nonce: string; publisherKeyId: string; seenAt: Date; }
+
+function socialMatch(row: Record<string, unknown>, params: unknown[]): boolean {
+  const strs = params.filter((x): x is string => typeof x === "string" && !(x.startsWith("%") && x.endsWith("%")));
+  const vals = new Set(Object.values(row).filter((v) => typeof v === "string"));
+  return strs.every((x) => vals.has(x));
 }
 
 class FakeQuery {
@@ -372,6 +403,56 @@ class FakeQuery {
     if (this.table === revokedNodesTable) {
       return this.fake.revokedNodeRows.map((r) => ({ ...r }));
     }
+    if (this.table === socialProfilesTable) {
+      let rows: Record<string, unknown>[] = this.fake.socialProfileRows.map((r) => ({ ...r }));
+      const params = sqlParams(this.cond);
+      const patterns = sqlRawStrings(this.cond).filter((x) => x.startsWith("%") && x.endsWith("%"));
+      const cutoff = params.find((x) => x instanceof Date) as Date | undefined;
+      if (patterns.length > 0) {
+        const needle = patterns[0]!.slice(1, -1).replace(/\\(.)/g, "$1").toLowerCase();
+        rows = rows.filter((r) => String(r.searchText).includes(needle) || String(r.handle).toLowerCase().includes(needle) || String(r.displayName).toLowerCase().includes(needle));
+      }
+      if (cutoff) rows = rows.filter((r) => (r.updatedAt as Date) > cutoff);
+      const vis = params.find((x) => x === "public" || x === "code_only" || x === "friends_only") as string | undefined;
+      if (vis && patterns.length > 0) rows = rows.filter((r) => r.visibility === vis);
+      else if (params.some((x) => typeof x === "string")) {
+        // exact lookups (publisher+key, handle, code, id, owner key, publisher-only)
+        const rest = params.filter((x) => x !== vis);
+        rows = rows.filter((r) => socialMatch(r, rest));
+      }
+      if (this.selection && "total" in this.selection) return [{ total: rows.length } as unknown as Record<string, unknown>];
+      rows.sort((a, b) => (b.updatedAt as Date).getTime() - (a.updatedAt as Date).getTime() || (String(a.id) < String(b.id) ? 1 : -1));
+      return rows;
+    }
+    if (this.table === socialHoldsTable) {
+      const params = sqlParams(this.cond);
+      return this.fake.socialHoldRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
+    }
+    if (this.table === socialPresenceTable) {
+      const params = sqlParams(this.cond);
+      return this.fake.socialPresenceRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
+    }
+    if (this.table === socialFriendshipsTable) {
+      const params = sqlParams(this.cond);
+      const strs = [...new Set(params.filter((x): x is string => typeof x === "string"))];
+      return this.fake.socialFriendshipRows.filter((r) => {
+        if (strs.length === 0) return true;
+        const vals = new Set([r.id, r.lowProfileId, r.highProfileId, r.requesterId, r.status, r.blockedById]);
+        return strs.every((x) => vals.has(x));
+      }).map((r) => ({ ...r }));
+    }
+    if (this.table === socialBaselinesTable) {
+      const params = sqlParams(this.cond);
+      return this.fake.socialBaselineRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
+    }
+    if (this.table === socialNoncesTable) {
+      const params = sqlParams(this.cond);
+      return this.fake.socialNonceRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
+    }
+    if (this.table === catalogTable) {
+      // fallback (social playlist resolution queries by publisher only may reach here if earlier branch missed)
+      return [];
+    }
     return [];
   }
 }
@@ -525,6 +606,44 @@ class InsertQuery {
       }
       return [];
     }
+    if (this.table === socialProfilesTable) {
+      const v = rows[0] as unknown as SocialProfileRow;
+      const existing = fake.socialProfileRows.find((r) => r.publisherKeyId === v.publisherKeyId && r.profileKey === v.profileKey);
+      if (existing && this.updateSet) { Object.assign(existing, this.updateSet); return [{ ...existing }]; }
+      if (!existing) fake.socialProfileRows.push({ ...v });
+      return [{ ...(existing ?? v) }];
+    }
+    if (this.table === socialHoldsTable) {
+      const v = rows[0] as unknown as SocialHoldRow;
+      const existing = fake.socialHoldRows.find((r) => r.handle === v.handle);
+      if (existing && this.updateSet) Object.assign(existing, this.updateSet);
+      else if (!existing) fake.socialHoldRows.push({ ...v });
+      return [];
+    }
+    if (this.table === socialPresenceTable) {
+      const v = rows[0] as unknown as SocialPresenceRow;
+      const existing = fake.socialPresenceRows.find((r) => r.profileId === v.profileId);
+      if (existing && this.updateSet) Object.assign(existing, this.updateSet);
+      else if (!existing) fake.socialPresenceRows.push({ ...v });
+      return [{ ...(existing ?? v) }];
+    }
+    if (this.table === socialFriendshipsTable) {
+      for (const v of rows as unknown as SocialFriendshipRow[]) fake.socialFriendshipRows.push({ ...v });
+      return rows;
+    }
+    if (this.table === socialBaselinesTable) {
+      const v = rows[0] as unknown as SocialBaselineRow;
+      const existing = fake.socialBaselineRows.find((r) => r.key === v.key);
+      if (existing && this.updateSet) Object.assign(existing, this.updateSet);
+      else if (!existing) fake.socialBaselineRows.push({ ...v });
+      return [];
+    }
+    if (this.table === socialNoncesTable) {
+      const v = rows[0] as unknown as SocialNonceRow;
+      if (fake.socialNonceRows.some((r) => r.nonce === v.nonce)) return [];
+      fake.socialNonceRows.push({ ...v });
+      return [{ ...v }];
+    }
     // indexPublications and anything else: accept and forget.
     return [];
   }
@@ -566,6 +685,12 @@ export class FakeSinDb {
   seenBindingRows: SeenBindingRow[] = [];
   revokedNodeRows: { nodeId: string }[] = [];
   nonceRows = new Map<string, { nodeId: string; nonceHash: string; expiresAt: Date }>();
+  socialProfileRows: SocialProfileRow[] = [];
+  socialHoldRows: SocialHoldRow[] = [];
+  socialPresenceRows: SocialPresenceRow[] = [];
+  socialFriendshipRows: SocialFriendshipRow[] = [];
+  socialBaselineRows: SocialBaselineRow[] = [];
+  socialNonceRows: SocialNonceRow[] = [];
   touchAttempts = 0;
   touchApplied = 0;
   transactions = 0;
@@ -679,8 +804,24 @@ export class FakeSinDb {
               revocationApplied = true;
             }
           }
+          // Social tables: apply eagerly (routes may await with or without .returning())
+          let socialUpdated: Record<string, unknown>[] = [];
+          if (table === socialProfilesTable) {
+            const params = sqlParams(cond);
+            const row = fake.socialProfileRows.find((r) => params.some((x) => x === r.id) || (params.length >= 2 && params.includes(r.publisherKeyId) && params.includes(r.profileKey)) || params.includes(r.friendCode));
+            if (row) { Object.assign(row, v); socialUpdated = [{ ...row }]; }
+          } else if (table === socialFriendshipsTable) {
+            const params = sqlParams(cond);
+            const row = fake.socialFriendshipRows.find((r) => params.includes(r.id));
+            if (row) { Object.assign(row, v); socialUpdated = [{ ...row }]; }
+          } else if (table === socialPresenceTable) {
+            const params = sqlParams(cond);
+            const row = fake.socialPresenceRows.find((r) => params.includes(r.profileId));
+            if (row) { Object.assign(row, v); socialUpdated = [{ ...row }]; }
+          }
           return {
             returning: async () => {
+              if (table === socialProfilesTable || table === socialFriendshipsTable || table === socialPresenceTable) return socialUpdated;
               if (table === revocationStateTable) {
                 return revocationApplied && fake.revocationState
                   ? [{ issuer: fake.revocationState.issuer }]
@@ -757,6 +898,38 @@ export class FakeSinDb {
             );
             this.catalogRows = this.catalogRows.filter((r) => !gone.includes(r));
             return gone.map((r) => ({ id: r.id }));
+          }
+          if (table === socialProfilesTable) {
+            const params = sqlParams(cond) as string[];
+            const gone = this.socialProfileRows.filter((r) => params.length > 0 && params.every((x) => [r.publisherKeyId, r.profileKey, r.id, r.handle, r.friendCode].includes(x)));
+            const goneIds = new Set(gone.map((r) => r.id));
+            this.socialProfileRows = this.socialProfileRows.filter((r) => !goneIds.has(r.id));
+            this.socialPresenceRows = this.socialPresenceRows.filter((r) => !goneIds.has(r.profileId));
+            this.socialFriendshipRows = this.socialFriendshipRows.filter((r) => !goneIds.has(r.lowProfileId) && !goneIds.has(r.highProfileId));
+            return gone.map((r) => ({ ...r }));
+          }
+          if (table === socialPresenceTable) {
+            const params = sqlParams(cond) as string[];
+            const gone = this.socialPresenceRows.filter((r) => params.includes(r.profileId));
+            this.socialPresenceRows = this.socialPresenceRows.filter((r) => !gone.includes(r));
+            return gone.map((r) => ({ ...r }));
+          }
+          if (table === socialFriendshipsTable) {
+            const params = sqlParams(cond) as string[];
+            const gone = this.socialFriendshipRows.filter((r) => params.includes(r.id));
+            this.socialFriendshipRows = this.socialFriendshipRows.filter((r) => !gone.includes(r));
+            return gone.map((r) => ({ ...r }));
+          }
+          if (table === socialHoldsTable) {
+            const params = sqlParams(cond) as string[];
+            this.socialHoldRows = this.socialHoldRows.filter((r) => !params.includes(r.handle));
+            return [];
+          }
+          if (table === socialNoncesTable) {
+            const [param] = sqlParams(cond);
+            const cutoff = param as Date;
+            if (cutoff instanceof Date) this.socialNonceRows = this.socialNonceRows.filter((r) => !(r.seenAt < cutoff));
+            return [];
           }
           if (table === aggregateCountsTable) {
             const cutoff = param as string;

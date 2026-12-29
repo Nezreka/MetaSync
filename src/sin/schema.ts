@@ -19,6 +19,7 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  boolean,
   index,
   integer,
   jsonb,
@@ -320,6 +321,102 @@ export const catalogPlaylists = pgTable(
     ),
     index("catalog_playlists_updated_at_idx").on(t.updatedAt),
   ],
+);
+
+/**
+ * Social tables (migration 0016, MetaSync Social v2). Opt-in only:
+ * never joined to SIN's signal tables. Profiles are owned by a
+ * publisher_key_id for routine writes and by an immutable Ed25519
+ * owner_public_key for reclaim across portal-key rotation.
+ */
+export const socialProfiles = pgTable(
+  "social_profiles",
+  {
+    id: text("id").primaryKey(),
+    publisherKeyId: text("publisher_key_id").notNull(),
+    publisherNodeId: text("publisher_node_id").notNull(),
+    profileKey: text("profile_key").notNull(),
+    handle: text("handle").notNull(),
+    displayName: text("display_name").notNull(),
+    bio: text("bio").notNull().default(""),
+    avatarDataUrl: text("avatar_data_url").notNull().default(""),
+    avatarColor: text("avatar_color").notNull().default(""),
+    visibility: text("visibility").notNull().default("code_only"),
+    friendCode: text("friend_code").notNull(),
+    showNowPlaying: boolean("show_now_playing").notNull().default(false),
+    showTopPlays: boolean("show_top_plays").notNull().default(true),
+    showPlaylists: boolean("show_playlists").notNull().default(true),
+    ownerPublicKey: text("owner_public_key").notNull(),
+    statsSnapshot: jsonb("stats_snapshot").notNull().default({}),
+    playlistEntryKeys: jsonb("playlist_entry_keys").$type<string[]>().notNull().default([]),
+    searchText: text("search_text").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    uniqueIndex("social_profiles_publisher_profile_uq").on(t.publisherKeyId, t.profileKey),
+    uniqueIndex("social_profiles_handle_uq").on(t.handle),
+    uniqueIndex("social_profiles_friend_code_uq").on(t.friendCode),
+    uniqueIndex("social_profiles_owner_pubkey_uq").on(t.ownerPublicKey),
+    index("social_profiles_visibility_updated_idx").on(t.visibility, t.updatedAt),
+  ],
+);
+
+export const socialHandleHolds = pgTable("social_handle_holds", {
+  handle: text("handle").primaryKey(),
+  ownerPublicKey: text("owner_public_key").notNull(),
+  releasedAt: timestamp("released_at", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+export const socialPresence = pgTable("social_presence", {
+  profileId: text("profile_id").primaryKey().references(() => socialProfiles.id, { onDelete: "cascade" }),
+  trackTitle: text("track_title").notNull(),
+  artistName: text("artist_name").notNull(),
+  albumName: text("album_name").notNull().default(""),
+  recordingMbid: text("recording_mbid").notNull().default(""),
+  releaseGroupMbid: text("release_group_mbid").notNull().default(""),
+  durationMs: integer("duration_ms").notNull().default(0),
+  positionMs: integer("position_ms").notNull().default(0),
+  paused: boolean("paused").notNull().default(false),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});
+
+export const socialFriendships = pgTable(
+  "social_friendships",
+  {
+    id: text("id").primaryKey(),
+    lowProfileId: text("low_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    highProfileId: text("high_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    requesterId: text("requester_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    status: text("status").notNull(),
+    blockedById: text("blocked_by_id"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [uniqueIndex("social_friendships_pair_uq").on(t.lowProfileId, t.highProfileId)],
+);
+
+export const socialBaselines = pgTable("social_baselines", {
+  key: text("key").primaryKey(),
+  week: text("week").notNull(),
+  genreShares: jsonb("genre_shares").notNull(),
+  obscurityBands: jsonb("obscurity_bands").notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});
+
+/** Reclaim replay nonces (migration 0016). Named social_request_nonces
+ *  because sin_request_nonces already exists (migration 0004) with the
+ *  node-signature shape. Columns exactly as specified for reclaim:
+ *  nonce PK, publisher_key_id, seen_at. */
+export const socialRequestNonces = pgTable(
+  "social_request_nonces",
+  {
+    nonce: text("nonce").primaryKey(),
+    publisherKeyId: text("publisher_key_id").notNull(),
+    seenAt: timestamp("seen_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [index("social_request_nonces_seen_at_idx").on(t.seenAt)],
 );
 
 /**
