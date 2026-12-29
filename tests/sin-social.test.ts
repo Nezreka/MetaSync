@@ -188,15 +188,20 @@ describe("social profile looks", () => {
   const publish = (more: Record<string, unknown>) =>
     validateSocialProfilePublish({ handle: "looker", display_name: "X", owner_public_key: makeOwner().publicB64, ...more });
 
-  test("only names from the lists; none is fine and means the default", () => {
+  test("only names from the lists; absent is not the same as null", () => {
     for (const template_id of SOCIAL_TEMPLATES) for (const accent of [...SOCIAL_ACCENTS, null]) {
       const r = publish({ template_id, accent });
       assert.ok(r.ok);
       assert.deepEqual([r.value.template_id, r.value.accent], [template_id, accent]);
     }
+    // absent keys stay undefined, so an update can tell "an older
+    // SoulSync that sent neither" apart from "clear the look"
     const plain = publish({});
     assert.ok(plain.ok);
-    assert.deepEqual([plain.value.template_id, plain.value.accent], [null, null]);
+    assert.deepEqual([plain.value.template_id, plain.value.accent], [undefined, undefined]);
+    const cleared = publish({ template_id: null, accent: null });
+    assert.ok(cleared.ok);
+    assert.deepEqual([cleared.value.template_id, cleared.value.accent], [null, null]);
     for (const bad of [{ template_id: "rainbow" }, { template_id: "" }, { template_id: ["paper"] }, { template_id: "Midnight" },
       { accent: "#ff0000" }, { accent: "url(//e.x)" }, { accent: 7 }]) {
       const r = publish(bad);
@@ -219,9 +224,25 @@ describe("social profile looks", () => {
     assert.match(String(seen.joined), /^\d{4}-\d{2}$/);
     assert.equal("created_at" in seen, false);
 
-    // a publish without them (an older SoulSync) goes back to the default
+    // a publish without them (an older SoulSync) keeps the look it cannot see
     const again = JSON.stringify(profileBody(owner, "look", { handle: "dressed" }, false));
     assert.equal((await tokenCall(app, tA, nodeA, "PUT", "/v1/social/profiles/look", again)).status, 200);
+    seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["paper", "red"]);
+    // ... and a second publish without them keeps it too
+    assert.equal((await tokenCall(app, tA, nodeA, "PUT", "/v1/social/profiles/look", again)).status, 200);
+    seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["paper", "red"]);
+
+    // a publish that names a different look replaces it
+    const changed = JSON.stringify(profileBody(owner, "look", { handle: "dressed", template_id: "mono", accent: "blue" }, false));
+    assert.equal((await tokenCall(app, tA, nodeA, "PUT", "/v1/social/profiles/look", changed)).status, 200);
+    seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["mono", "blue"]);
+
+    // explicit nulls take the look back to the default
+    const cleared = JSON.stringify(profileBody(owner, "look", { handle: "dressed", template_id: null, accent: null }, false));
+    assert.equal((await tokenCall(app, tA, nodeA, "PUT", "/v1/social/profiles/look", cleared)).status, 200);
     seen = await see();
     assert.deepEqual([seen.template_id, seen.accent], ["midnight", null]);
 

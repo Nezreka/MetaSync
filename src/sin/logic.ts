@@ -2580,8 +2580,11 @@ export interface SocialProfilePublishInput {
   bio: string;
   avatar_data_url: string;
   avatar_color: string;
-  template_id: string | null;
-  accent: string | null;
+  // undefined = the key was absent from the publish (an older SoulSync
+  // that does not know looks): an update keeps the stored look, a create
+  // takes the default. null = explicitly no look, and clears a stored one.
+  template_id: string | null | undefined;
+  accent: string | null | undefined;
   visibility: SocialVisibility;
   show_now_playing: boolean;
   show_top_plays: boolean;
@@ -2700,6 +2703,8 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     }
   }
   if (input.avatar_color !== undefined && !isStringWithin(input.avatar_color, 32)) errors.push("avatar_color must be a string of at most 32 chars");
+  // The "must be one of: ..." wording is a cross-repo contract: SoulSync's
+  // publish fallback matches on it to retry without its look. Do not reword.
   for (const [field, list] of [["template_id", SOCIAL_TEMPLATES], ["accent", SOCIAL_ACCENTS]] as const) {
     if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
   }
@@ -2741,8 +2746,8 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     bio: (input.bio as string | undefined) ?? "",
     avatar_data_url: avatar,
     avatar_color: (input.avatar_color as string | undefined) ?? "",
-    template_id: lookIn(SOCIAL_TEMPLATES, input.template_id),
-    accent: lookIn(SOCIAL_ACCENTS, input.accent),
+    template_id: input.template_id === undefined ? undefined : lookIn(SOCIAL_TEMPLATES, input.template_id),
+    accent: input.accent === undefined ? undefined : lookIn(SOCIAL_ACCENTS, input.accent),
     visibility,
     show_now_playing: (input.show_now_playing as boolean | undefined) ?? false,
     show_top_plays: (input.show_top_plays as boolean | undefined) ?? true,
