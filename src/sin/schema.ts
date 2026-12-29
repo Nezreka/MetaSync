@@ -341,6 +341,9 @@ export const socialProfiles = pgTable(
     bio: text("bio").notNull().default(""),
     avatarDataUrl: text("avatar_data_url").notNull().default(""),
     avatarColor: text("avatar_color").notNull().default(""),
+    // migration 0017. null: the default template, its own accent
+    templateId: text("template_id"),
+    accent: text("accent"),
     visibility: text("visibility").notNull().default("code_only"),
     friendCode: text("friend_code").notNull(),
     showNowPlaying: boolean("show_now_playing").notNull().default(false),

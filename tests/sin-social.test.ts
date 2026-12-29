@@ -13,6 +13,8 @@ import {
 import { describe, test } from "node:test";
 import {
   portalKeyHash,
+  SOCIAL_ACCENTS,
+  SOCIAL_TEMPLATES,
   validateSocialProfilePublish,
 } from "../src/sin/logic.ts";
 import type { SinDb } from "../src/sin/db.ts";
@@ -181,6 +183,55 @@ describe("social profile validation", () => {
 });
 
 /* ---------------- profile routes ---------------- */
+
+describe("social profile looks", () => {
+  const publish = (more: Record<string, unknown>) =>
+    validateSocialProfilePublish({ handle: "looker", display_name: "X", owner_public_key: makeOwner().publicB64, ...more });
+
+  test("only names from the lists; none is fine and means the default", () => {
+    for (const template_id of SOCIAL_TEMPLATES) for (const accent of [...SOCIAL_ACCENTS, null]) {
+      const r = publish({ template_id, accent });
+      assert.ok(r.ok);
+      assert.deepEqual([r.value.template_id, r.value.accent], [template_id, accent]);
+    }
+    const plain = publish({});
+    assert.ok(plain.ok);
+    assert.deepEqual([plain.value.template_id, plain.value.accent], [null, null]);
+    for (const bad of [{ template_id: "rainbow" }, { template_id: "" }, { template_id: ["paper"] }, { template_id: "Midnight" },
+      { accent: "#ff0000" }, { accent: "url(//e.x)" }, { accent: 7 }]) {
+      const r = publish(bad);
+      assert.equal(r.ok, false, JSON.stringify(bad));
+      // SoulSync looks for these words to send the profile without its look
+      assert.match((r as { errors: string[] }).errors.join(), /^(template_id|accent) must be one of: /);
+    }
+  });
+
+  test("kept, changed, taken back, and shown to everybody who sees the profile", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tA = await exchangeForToken(app, RAW_A, nodeA);
+    const tB = await exchangeForToken(app, RAW_B, nodeB);
+    const owner = makeOwner();
+    const made = await mustCreate(app, tA, nodeA, "look", owner, { handle: "dressed", template_id: "paper", accent: "red" });
+    assert.deepEqual([made.template_id, made.accent], ["paper", "red"]);
+    const see = async () => (await (await tokenCall(app, tB, nodeB, "GET", "/v1/social/profiles/by-handle/dressed")).json()) as Record<string, unknown>;
+    let seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["paper", "red"]);
+    assert.match(String(seen.joined), /^\d{4}-\d{2}$/);
+    assert.equal("created_at" in seen, false);
+
+    // a publish without them (an older SoulSync) goes back to the default
+    const again = JSON.stringify(profileBody(owner, "look", { handle: "dressed" }, false));
+    assert.equal((await tokenCall(app, tA, nodeA, "PUT", "/v1/social/profiles/look", again)).status, 200);
+    seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["midnight", null]);
+
+    // a name this version doesn't know, whatever put it there
+    const row = fake.socialProfileRows.find((r) => r.handle === "dressed")!;
+    row.templateId = "from_the_future"; row.accent = "<b>";
+    seen = await see();
+    assert.deepEqual([seen.template_id, seen.accent], ["midnight", null]);
+  });
+});
 
 describe("social profile routes", () => {
   test("create requires owner proof; bad signature rejected; update works; mismatch 409", async () => {

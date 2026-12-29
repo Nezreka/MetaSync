@@ -164,7 +164,7 @@ export interface CatalogRow {
 
 export interface SocialProfileRow {
   id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
-  handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string;
+  handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string; templateId: string | null; accent: string | null;
   visibility: string; friendCode: string; showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
   ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[]; searchText: string;
   createdAt: Date; updatedAt: Date;

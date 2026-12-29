@@ -2562,6 +2562,16 @@ export const SOCIAL_HANDLE_PATTERN = /^[a-z0-9][a-z0-9._-]{2,23}$/;
 export const SOCIAL_VISIBILITIES = ["public", "code_only", "friends_only"] as const;
 export type SocialVisibility = (typeof SOCIAL_VISIBILITIES)[number];
 
+/**
+ * How a profile page is dressed: names only, never colours or addresses a
+ * client could be made to load. SoulSync keeps the same two lists
+ * (core/social/looks.py) and draws them. No value is the default template
+ * with its own accent.
+ */
+export const SOCIAL_TEMPLATES = ["midnight", "sunset_vinyl", "clean_light", "neon_nights", "paper", "mono"] as const;
+export const SOCIAL_ACCENTS = ["green", "purple", "blue", "cyan", "orange", "pink", "red", "yellow", "white"] as const;
+const lookIn = (list: readonly string[], raw: unknown): string | null => (typeof raw === "string" && list.includes(raw) ? raw : null);
+
 export interface SocialOwnerProof { timestamp: number; signature: string; }
 
 export interface SocialProfilePublishInput {
@@ -2570,6 +2580,8 @@ export interface SocialProfilePublishInput {
   bio: string;
   avatar_data_url: string;
   avatar_color: string;
+  template_id: string | null;
+  accent: string | null;
   visibility: SocialVisibility;
   show_now_playing: boolean;
   show_top_plays: boolean;
@@ -2656,7 +2668,7 @@ export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<st
   return raw as Record<string, unknown>;
 }
 
-const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
+const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
 
 export function validateSocialProfilePublish(input: unknown): SocialValidationResult {
   const errors: string[] = [];
@@ -2688,6 +2700,9 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     }
   }
   if (input.avatar_color !== undefined && !isStringWithin(input.avatar_color, 32)) errors.push("avatar_color must be a string of at most 32 chars");
+  for (const [field, list] of [["template_id", SOCIAL_TEMPLATES], ["accent", SOCIAL_ACCENTS]] as const) {
+    if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
+  }
   let visibility: SocialVisibility = "code_only";
   if (input.visibility !== undefined) {
     if (!(SOCIAL_VISIBILITIES as readonly string[]).includes(input.visibility as string)) errors.push("visibility must be one of: public, code_only, friends_only");
@@ -2726,6 +2741,8 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     bio: (input.bio as string | undefined) ?? "",
     avatar_data_url: avatar,
     avatar_color: (input.avatar_color as string | undefined) ?? "",
+    template_id: lookIn(SOCIAL_TEMPLATES, input.template_id),
+    accent: lookIn(SOCIAL_ACCENTS, input.accent),
     visibility,
     show_now_playing: (input.show_now_playing as boolean | undefined) ?? false,
     show_top_plays: (input.show_top_plays as boolean | undefined) ?? true,
@@ -2800,6 +2817,7 @@ export function socialSearchText(handle: string, displayName: string): string {
 export interface SocialProfileRowLike {
   id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
   handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string;
+  templateId: string | null; accent: string | null;
   visibility: string; friendCode: string;
   showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
   ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[];
@@ -2821,6 +2839,8 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
   const base: Record<string, unknown> = {
     id: row.id, handle: row.handle, display_name: row.displayName, bio: row.bio,
     avatar_data_url: row.avatarDataUrl, avatar_color: row.avatarColor,
+    // checked again on the way out: a name this version doesn't know is the default
+    template_id: lookIn(SOCIAL_TEMPLATES, row.templateId) ?? SOCIAL_TEMPLATES[0], accent: lookIn(SOCIAL_ACCENTS, row.accent),
     visibility: row.visibility, node_fingerprint: nodeFingerprint,
   };
   if (viewer.isOwner) {
@@ -2849,6 +2869,8 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
   const p = freshPresence(row, viewer);
   if (p) out.presence = p;
   if (row.showPlaylists) out.playlists = viewer.playlists ?? [];
+  // the month is enough for "here since"
+  out.joined = row.createdAt.toISOString().slice(0, 7);
   out.updated_at = row.updatedAt.toISOString();
   return out;
 }

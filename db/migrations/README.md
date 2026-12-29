@@ -29,6 +29,8 @@ psql "$DATABASE_URL_UNPOOLED" -f db/migrations/0001_sin_init.sql
 | `0013_binding_unique_on_live_keys.sql` | Narrows `portal_keys_bound_node_public_key_uq` to unrevoked keys, so Regenerate can carry an approved node to the new key and a node on a revoked key can be approved on another. **Apply before deploying the matching portal.** |
 | `0014_catalog_playlists.sql` | `catalog_playlists`: the public playlist catalog (playlist sharing phase 3) — one row per (publisher key, entry key), tracks as JSONB, server-built search text. **Apply before deploying the matching backend**: the catalog routes read and write this table. |
 | `0015_listen_track_signal.sql` | `listen_track`, the ninth signal type: widens the signal CHECK constraints on `raw_reports`, `aggregates`, `aggregate_counts`. (0014 is the playlist-catalog migration.) **Apply before deploying the matching backend**: an old backend rejects the new type. |
+| `0016_social_profiles.sql` | Social: `social_profiles`, `social_handle_holds`, `social_presence`, `social_friendships`, `social_baselines`, `social_request_nonces`. **Apply before deploying the matching backend.** |
+| `0017_social_profile_looks.sql` | `social_profiles.template_id` and `accent` (how a profile page is dressed; names from a fixed list, both nullable). **Apply before deploying the matching backend**: it names both columns in every read of a profile, so without them every social call fails. Harmless for the old backend. |
 
 There is no `0011`: it belonged to a metadata claims-ingest design that
 never shipped.
