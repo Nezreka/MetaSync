@@ -36,6 +36,7 @@
       <a href="{{ url_for('dashboard') }}"{% if request.endpoint == 'dashboard' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("dashboard") }}</span>Dashboard</a>
       <a href="{{ url_for('preview') }}"{% if request.endpoint == 'preview' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("preview") }}</span>Payload preview</a>
       <a href="{{ url_for('enrichment') }}"{% if request.endpoint == 'enrichment' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("enrichment") }}</span>Enrichment</a>
+      <a href="{{ url_for('hear_settings') }}"{% if request.endpoint == 'hear_settings' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("enrichment") }}</span>Hear storage</a>
       <p class="nav-label">Connect</p>
       <a href="{{ url_for('soulsync_settings') }}"{% if request.endpoint == 'soulsync_settings' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("soulsync") }}</span>SoulSync</a>
       <a href="{{ url_for('pools') }}"{% if request.endpoint == 'pools' %} class="active" aria-current="page"{% endif %}><span class="nav-icon">{{ icon("pools") }}</span>Pools</a>

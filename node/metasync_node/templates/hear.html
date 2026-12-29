@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}MetaSync · Hear{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <p class="eyebrow-chip">Hear · Song identification</p>
+  <h1>Hear fingerprint storage</h1>
+  <p class="page-sub">SoulSync computes a small fingerprint (a list of landmark hashes, never audio)
+  for every track in your library and stores it here, so this node can identify songs and answer
+  other nodes' identification asks. The data is derived from your files and can be recomputed,
+  but moving it is instant — changing the folder below moves the existing store and keeps serving.</p>
+</div>
+
+<section class="card">
+  <div class="card-head">
+    <p class="eyebrow">Storage</p>
+    <h2>Where fingerprints live</h2>
+  </div>
+  <dl>
+    <dt>Data folder</dt><dd><code>{{ hear.data_dir }}</code></dd>
+    <dt>Tracks fingerprinted</dt><dd>{{ hear.tracks }}</dd>
+    <dt>Landmarks stored</dt><dd>{{ hear.landmarks }}</dd>
+    <dt>Storage used</dt><dd>{{ hear.bytes_used }} bytes</dd>
+    <dt>Answering identification asks</dt><dd>{{ "On" if hear.answering_enabled else "Off" }}</dd>
+  </dl>
+  <form method="post" class="form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label>New data folder <span class="muted">(blank = the node's state folder)</span>
+      <input type="text" name="hear_data_dir" value="{{ hear_data_dir_setting or '' }}" placeholder="{{ default_dir }}">
+    </label>
+    <div class="row">
+      <button class="primary" type="submit" name="action" value="move">Move store &amp; save</button>
+    </div>
+  </form>
+  <p class="muted">The existing store moves to the new folder; nothing is recomputed and no track
+  identity is lost. If a move fails, the store keeps serving from the old folder.</p>
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <p class="eyebrow">Answering</p>
+    <h2>Answer other nodes' asks</h2>
+  </div>
+  <p class="muted">Answering reveals that this node holds a recording, the same exposure as answering
+  a metadata ask. Until you change it here, this setting mirrors your metadata answering choice.</p>
+  <form method="post" class="form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label><input type="checkbox" name="hear_answering" {% if hear.answering_enabled %}checked{% endif %}> Answer identification asks</label>
+    <div class="row">
+      <button type="submit" name="action" value="answering">Save</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

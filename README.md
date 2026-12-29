@@ -54,8 +54,10 @@ Bare metal:
 ```bash
 cd node
 pip install -r requirements.txt
-METASYNC_STATE_DIR=./data python3 run.py
+python3 run.py
 ```
+
+(Windows: double-click `start.bat`.)
 
 Open http://localhost:8790 and set an admin password on first run.
 
@@ -146,6 +148,46 @@ library size, usernames, emails, IP-based identity, or your SoulSync URL.
 - **Users can never publish.** Nodes only push their own signals and pull
   data. The shared charts are composed and published by the pool server
   itself — no node can publish.
+
+## Social profiles (optional, and a different thing entirely)
+
+Everything above is the anonymous weekly tally system: no accounts, no
+names, nothing about a person. **Social is separate, and it is off until
+you turn it on.** If you never enable it, you have zero social rows on
+the server — the two systems never touch.
+
+A social profile is something you deliberately publish so friends can
+find you: an `@handle`, a display name, a short bio, a tiny avatar, and
+a taste snapshot (your top artists, tracks, albums and genres over the
+last 30 days and 6 months — summaries, never a listening log). Profiles
+have a visibility setting (`public`, `code_only`, or `friends_only`),
+and friends are mutual: requests, accepts, declines and blocks, like
+any social graph.
+
+- **Now Playing is opt-in twice over.** Presence defaults to **off**.
+  Even with it on, your node only sends it when someone is actually
+  allowed to see it (your profile is public, or you have at least one
+  accepted friend) — and the server refuses it outright when the
+  setting is off. A presence row is overwritten in place and expires
+  after 5 minutes. It is never logged and never becomes history.
+- **Your handle belongs to a key only you hold.** Every profile carries
+  an Ed25519 owner key generated on your SoulSync server. Rotating or
+  regenerating your portal key, rebinding your node, or restoring a
+  backup on new hardware never strands your `@handle` or your friend
+  graph: SoulSync signs a reclaim with that owner key and the server
+  rebinds the same profile to the new portal key. The server never
+  sees portal user ids — it knows profiles by their owner keys and
+  your node's publisher key, nothing else.
+- **Baselines are the anonymous side helping the social side.** Once a
+  week the server composes global genre shares and artist obscurity
+  bands from the anonymous tallies above. SoulSync compares your taste
+  snapshot against those baselines locally (genre lift, obscurity
+  percentile) — the comparison happens on your machine, not the
+  server's.
+
+Deleting your profile deletes it: presence and friendships cascade
+away with it, and your old handle is held for 90 days so nobody else
+can grab it and impersonate you.
 
 ## What you get back
 

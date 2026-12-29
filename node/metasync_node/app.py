@@ -20,6 +20,7 @@ from flask import Flask, abort, flash, redirect, render_template, request, sessi
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import __version__
+from .hear import HearError
 from .meta import enrichment as enrichment_view
 from .service import NodeService, PairingError, PairingRateLimited, check_pool_url
 
@@ -29,6 +30,12 @@ MACHINE_POST_PATHS = frozenset({
     "/local/handoff/pool-key", "/local/disconnect",
     "/local/meta/preview", "/local/meta/query",
     "/local/catalog/publish", "/local/catalog/unpublish",
+    "/local/hear/ingest", "/local/hear/remove",
+    "/local/hear/config", "/local/hear/identify",
+    "/local/social/profile", "/local/social/profile/reclaim",
+    "/local/social/profile/rotate-code", "/local/social/presence",
+    "/local/social/friends/request", "/local/social/friends/respond",
+    "/local/social/friends/remove",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -371,6 +378,171 @@ def create_app(service: NodeService) -> Flask:
         )
         return payload, status
 
+    # -- Hear (song identification): SoulSync ingests the fp v1
+    # blobs it computed and asks identifications through here; the
+    # node stores, matches, answers and merges (design-hear.md).
+    @app.post("/local/hear/ingest")
+    @local_key_required
+    def local_hear_ingest():
+        try:
+            return service.hear_ingest(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
+    @app.post("/local/hear/remove")
+    @local_key_required
+    def local_hear_remove():
+        try:
+            return service.hear_remove(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
+    @app.get("/local/hear/status")
+    @local_key_required
+    def local_hear_status():
+        return service.hear_status()
+
+    @app.post("/local/hear/config")
+    @local_key_required
+    def local_hear_config():
+        return service.hear_config(_json_body())
+
+    @app.post("/local/hear/identify")
+    @local_key_required
+    def local_hear_identify():
+        try:
+            return service.hear_identify(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
+    @app.post("/local/social/profile")
+    @local_key_required
+    def local_social_profile_publish():
+        # SoulSync publishes one of its profiles: the profile fields
+        # plus profile_key are forwarded to every enabled pool, which
+        # scopes the write to this node's publisher identity.
+        payload, status = service.local_social_publish_profile(_json_body())
+        return payload, status
+
+    @app.post("/local/social/profile/reclaim")
+    @local_key_required
+    def local_social_profile_reclaim():
+        # After a portal key rotation: SoulSync's Ed25519-signed
+        # reclaim payload ({"payload": {...}}, or the payload itself).
+        body = _json_body()
+        inner = body.get("payload")
+        payload, status = service.local_social_reclaim_profile(
+            inner if isinstance(inner, dict) else body)
+        return payload, status
+
+    @app.post("/local/social/profile/rotate-code")
+    @local_key_required
+    def local_social_profile_rotate_code():
+        body = _json_body()
+        payload, status = service.local_social_rotate_code(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.delete("/local/social/profile")
+    @local_key_required
+    def local_social_profile_delete():
+        body = _json_body()
+        payload, status = service.local_social_delete_profile(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.post("/local/social/presence")
+    @local_key_required
+    def local_social_presence_update():
+        # Now Playing heartbeat: {profile_key, ...presence fields}.
+        # The service debounces to one pool push per 5s per profile.
+        body = _json_body()
+        profile_key = str(body.get("profile_key") or "")
+        presence = {k: v for k, v in body.items() if k != "profile_key"}
+        payload, status = service.local_social_update_presence(profile_key, presence)
+        return payload, status
+
+    @app.delete("/local/social/presence")
+    @local_key_required
+    def local_social_presence_clear():
+        body = _json_body()
+        payload, status = service.local_social_clear_presence(
+            str(body.get("profile_key") or ""))
+        return payload, status
+
+    @app.get("/local/social/search")
+    @local_key_required
+    def local_social_search():
+        limit = request.args.get("limit", default=20, type=int)
+        offset = request.args.get("offset", default=0, type=int)
+        payload, status = service.local_social_search(
+            request.args.get("q", ""),
+            20 if limit is None else limit,
+            0 if offset is None else offset,
+        )
+        return payload, status
+
+    @app.get("/local/social/profile/<handle>")
+    @local_key_required
+    def local_social_profile_get(handle):
+        payload, status = service.local_social_get_profile(
+            handle, request.args.get("as_profile_key", ""))
+        return payload, status
+
+    @app.get("/local/social/profile/code/<code>")
+    @local_key_required
+    def local_social_profile_get_by_code(code):
+        payload, status = service.local_social_get_profile_by_code(code)
+        return payload, status
+
+    @app.get("/local/social/friends")
+    @local_key_required
+    def local_social_friends_list():
+        # Cached 15s per profile_key in the service; any friend
+        # mutation (or a profile delete) invalidates it.
+        payload, status = service.local_social_list_friends(
+            request.args.get("profile_key", ""))
+        return payload, status
+
+    @app.post("/local/social/friends/request")
+    @local_key_required
+    def local_social_friends_request():
+        body = _json_body()
+        payload, status = service.local_social_request_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("target_handle") or ""),
+            str(body.get("target_code") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/friends/respond")
+    @local_key_required
+    def local_social_friends_respond():
+        body = _json_body()
+        payload, status = service.local_social_respond_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("friendship_id") or ""),
+            str(body.get("action") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/friends/remove")
+    @local_key_required
+    def local_social_friends_remove():
+        body = _json_body()
+        payload, status = service.local_social_remove_friend(
+            str(body.get("profile_key") or ""),
+            str(body.get("friendship_id") or ""),
+        )
+        return payload, status
+
+    @app.get("/local/social/baselines")
+    @local_key_required
+    def local_social_baselines():
+        # Global genre/obscurity baselines, cached 1h in the service.
+        payload, status = service.local_social_baselines()
+        return payload, status
+
     @app.post("/local/disconnect")
     @local_key_required
     def local_disconnect():
@@ -501,6 +673,40 @@ def create_app(service: NodeService) -> Flask:
             connected=bool(current.get("url") and current.get("api_key")),
             status=service.status(),
             local_key_once=session.pop("local_api_key_once", None),
+        )
+
+    @app.route("/settings/hear", methods=["GET", "POST"])
+    @login_required
+    def hear_settings():
+        # The Hear folder setting is owned by this UI (SoulSync's
+        # settings write only the answering toggle, through
+        # /local/hear/config). The storage readout rides along, per
+        # the design: folder and storage-used are shown together.
+        if request.method == "POST":
+            action = request.form.get("action", "")
+            if action == "move":
+                try:
+                    service.set_hear_data_dir(
+                        request.form.get("hear_data_dir", ""))
+                    flash("Hear store moved. Fingerprints now live in "
+                          f"{service.hear_status()['data_dir']}.", "ok")
+                except Exception as err:  # noqa: BLE001 - shown, not hidden
+                    flash(f"Move failed ({err}). The store is still "
+                          "serving from the old folder.", "error")
+            elif action == "answering":
+                store.settings["hear_answering"] = \
+                    request.form.get("hear_answering") == "on"
+                store.save_settings()
+                service.sync_relay_client()
+                flash("Hear answering is now "
+                      f"{'ON' if store.settings['hear_answering'] else 'OFF'}.",
+                      "ok")
+            return redirect(url_for("hear_settings"))
+        return render_template(
+            "hear.html",
+            hear=service.hear_status(),
+            hear_data_dir_setting=store.settings.get("hear_data_dir") or "",
+            default_dir=str(store.dir),
         )
 
     @app.route("/pools", methods=["GET", "POST"])
