@@ -8,8 +8,12 @@ SoulSync itself. Design: [../DESIGN-NODE.md](../DESIGN-NODE.md).
 ```bash
 cd node
 pip install -r requirements.txt
-METASYNC_STATE_DIR=./data python3 run.py          # UI + scheduler
+python3 run.py          # UI + scheduler
 ```
+
+On Windows you can double-click `start.bat` in the main folder instead.
+Settings and keys are kept in `node/data`; set `METASYNC_STATE_DIR` to keep
+them somewhere else.
 
 Open http://localhost:8790 — first run asks you to set an admin password.
 Then connect your SoulSync and, optionally, join a pool. Other one-shot

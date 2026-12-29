@@ -282,8 +282,8 @@ scope only — **user nodes can never publish**).
 
 ## 6. What the node stores on the user's machine
 
-State dir: `METASYNC_STATE_DIR` (Docker default `/data`; bare metal
-typically `./data`). Files (`node/metasync_node/store.py`,
+State dir: `METASYNC_STATE_DIR` (Docker default `/data`; without it
+`node/data`). Files (`node/metasync_node/store.py`,
 `identity.py`):
 
 - **`node_key`** — the root secret (§5), 0600.
