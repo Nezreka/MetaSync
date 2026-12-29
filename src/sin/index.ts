@@ -58,7 +58,7 @@
  *
  * Signals are keyed by MusicBrainz IDs only. SoulID is NOT used by SIN.
  */
-import { randomInt, randomUUID, timingSafeEqual, verify as nodeVerify, type KeyObject } from "node:crypto";
+import { createHash, randomInt, randomUUID, timingSafeEqual, verify as nodeVerify, type KeyObject } from "node:crypto";
 import { and, count, desc, eq, gt, gte, ilike, inArray, isNotNull, isNull, lt, max, notInArray, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { getDb, type SinDb } from "./db.ts";
@@ -2762,11 +2762,14 @@ function generateFriendCode(): string {
   return `SS-${part()}-${part()}`;
 }
 async function uniqueFriendCode(db: SinDb): Promise<string> {
-  for (let i = 0; i < 20; i++) {
+  // Codes carry ~2^40 of entropy, so collisions should never happen; if
+  // they somehow keep happening, fail loudly rather than mint a malformed
+  // off-format code.
+  for (let i = 0; i < 100; i++) {
     const code = generateFriendCode();
     if (!(await findProfileByCode(db, code))) return code;
   }
-  return generateFriendCode() + generateFriendCode();
+  throw new Error("friend_code_unavailable");
 }
 async function writeHandleHold(db: SinDb, handle: string, ownerPublicKey: string, now: Date): Promise<void> {
   const expires = new Date(now.getTime() + HANDLE_HOLD_DAYS * 86_400_000);
@@ -2787,6 +2790,16 @@ async function checkHandleAvailable(db: SinDb, handle: string, ownerPublicKey: s
   }
   return null;
 }
+/** Map a Postgres unique violation (real PG, or the fake DB modelling it)
+ *  to the clean 409 the social routes promise — never a bare 500. */
+function uniqueViolationBody(e: unknown): Record<string, unknown> | null {
+  const err = e as { code?: string; constraint?: string } | null;
+  if (!err || err.code !== "23505") return null;
+  if (err.constraint?.includes("owner_pubkey")) return { error: "owner_key_in_use" };
+  if (err.constraint?.includes("handle")) return { error: "handle_taken" };
+  return { error: "conflict" };
+}
+
 function verifyOwnerSignature(ownerPublicKey: string, message: string, signatureB64: string): boolean {
   const raw = decodeBase64Url(ownerPublicKey, 32);
   const sig = decodeBase64Url(signatureB64, 64);
@@ -2824,13 +2837,16 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
   const input = validation.value;
   const now = new Date();
   type Outcome = { kind: "created"; row: SocialProfileDbRow } | { kind: "updated"; row: SocialProfileDbRow } | { kind: "error"; status: number; body: Record<string, unknown> };
-  const outcome: Outcome = await found.db.transaction(async (tx) => {
+  let outcome: Outcome;
+  try {
+    outcome = await found.db.transaction(async (tx) => {
     const txDb = tx as unknown as SinDb;
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`);
     const existing = await findProfileByPublisherKey(txDb, publisher.publisherKeyId, profileKey);
     if (existing) {
       if (existing.ownerPublicKey !== input.owner_public_key) return { kind: "error", status: 409, body: { error: "owner_key_mismatch" } };
       if (existing.handle !== input.handle) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"handle:" + input.handle}))`);
         const holdErr = await checkHandleAvailable(txDb, input.handle, input.owner_public_key, existing.id, now);
         if (holdErr) return { kind: "error", status: holdErr.status, body: holdErr.body };
         await writeHandleHold(txDb, existing.handle, existing.ownerPublicKey, now);
@@ -2854,6 +2870,16 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
     if (!isTimestampWithinWindow(input.owner_proof.timestamp, now, 300)) return { kind: "error", status: 403, body: { error: "invalid_owner_proof" } };
     const msg = `create:${profileKey}:${input.handle}:${input.owner_proof.timestamp}`;
     if (!verifyOwnerSignature(input.owner_public_key, msg, input.owner_proof.signature)) return { kind: "error", status: 403, body: { error: "invalid_owner_proof" } };
+    // One owner key owns exactly one profile, ever, through this door —
+    // re-entry after rotation goes through /reclaim.
+    const sameKey = await txDb.select().from(socialProfiles).where(eq(socialProfiles.ownerPublicKey, input.owner_public_key)).limit(1);
+    if (sameKey.length > 0) return { kind: "error", status: 409, body: { error: "owner_key_in_use" } };
+    // Create proofs are single-use: a captured create body must not be
+    // replayable under another publisher inside the timestamp window.
+    const proofNonce = `create:${createHash("sha256").update(input.owner_proof.signature).digest("hex")}`;
+    const usedProof = await txDb.select().from(socialRequestNonces).where(eq(socialRequestNonces.nonce, proofNonce)).limit(1);
+    if (usedProof.length > 0) return { kind: "error", status: 409, body: { error: "create_proof_used" } };
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${"handle:" + input.handle}))`);
     const countRows = await txDb.select({ total: count() }).from(socialProfiles).where(eq(socialProfiles.publisherKeyId, publisher.publisherKeyId));
     const published = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
     if (published >= SOCIAL_PROFILE_LIMIT) return { kind: "error", status: 403, body: { error: "profile_cap_reached", limit: SOCIAL_PROFILE_LIMIT, published } };
@@ -2869,8 +2895,14 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
       searchText: socialSearchText(input.handle, input.display_name), createdAt: now, updatedAt: now,
     } as SocialProfileDbRow;
     await txDb.insert(socialProfiles).values(row);
+    await txDb.insert(socialRequestNonces).values({ nonce: proofNonce, publisherKeyId: publisher.publisherKeyId, seenAt: now });
     return { kind: "created", row };
-  });
+    });
+  } catch (e) {
+    const uv = uniqueViolationBody(e);
+    if (uv) return c.json(uv, 409);
+    throw e;
+  }
   if (outcome.kind === "error") return c.json(outcome.body, outcome.status as 400);
   const view = await ownerView(found.db, outcome.row);
   return c.json(view, outcome.kind === "created" ? 201 : 200);
@@ -2908,12 +2940,15 @@ app.post("/v1/social/profiles/reclaim", async (c) => {
   const profile = await findProfileById(db, profileId);
   if (!profile || profile.ownerPublicKey !== ownerPublicKey) return c.json({ error: "not_found" }, 404);
   if (!isTimestampWithinWindow(timestamp, now, 300)) return c.json({ error: "timestamp_out_of_window" }, 400);
-  // Prune + consume nonce (stays consumed even if the signature fails).
+  // Verify the signature BEFORE consuming the nonce: the profile id and
+  // owner key are public values, so a nonce burned on an unsigned request
+  // would let anyone grief the real owner's reclaim.
+  const msg = `reclaim:${profileId}:${newProfileKey}:${timestamp}:${nonce}`;
+  if (!verifyOwnerSignature(ownerPublicKey, msg, signature)) return c.json({ error: "invalid_signature" }, 403);
+  // Prune + consume nonce (single-use for genuinely signed requests).
   await db.delete(socialRequestNonces).where(lt(socialRequestNonces.seenAt, new Date(now.getTime() - 10 * 60 * 1000)));
   const inserted = await db.insert(socialRequestNonces).values({ nonce, publisherKeyId: publisher.publisherKeyId, seenAt: now }).onConflictDoNothing().returning();
   if (inserted.length === 0) return c.json({ error: "replay_detected" }, 409);
-  const msg = `reclaim:${profileId}:${newProfileKey}:${timestamp}:${nonce}`;
-  if (!verifyOwnerSignature(ownerPublicKey, msg, signature)) return c.json({ error: "invalid_signature" }, 403);
   type Outcome = { kind: "ok"; row: SocialProfileDbRow } | { kind: "error"; status: number; body: Record<string, unknown> };
   const outcome: Outcome = await db.transaction(async (tx) => {
     const txDb = tx as unknown as SinDb;
@@ -2925,9 +2960,12 @@ app.post("/v1/social/profiles/reclaim", async (c) => {
       const published = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
       if (published >= SOCIAL_PROFILE_LIMIT) return { kind: "error", status: 409, body: { error: "profile_cap_reached", limit: SOCIAL_PROFILE_LIMIT, published } };
     }
+    const fresh = await findProfileById(txDb, profile.id);
+    if (!fresh || fresh.ownerPublicKey !== ownerPublicKey) return { kind: "error", status: 404, body: { error: "not_found" } };
     await txDb.update(socialProfiles).set({ publisherKeyId: publisher.publisherKeyId, publisherNodeId: publisher.publisherNodeId, profileKey: newProfileKey, updatedAt: now }).where(eq(socialProfiles.id, profile.id)).returning();
     const row = await findProfileById(txDb, profile.id);
-    return { kind: "ok", row: row! };
+    if (!row) return { kind: "error", status: 404, body: { error: "not_found" } };
+    return { kind: "ok", row };
   });
   if (outcome.kind === "error") return c.json(outcome.body, outcome.status as 400);
   return c.json(await ownerView(db, outcome.row), 200);
@@ -2944,8 +2982,15 @@ app.post("/v1/social/profiles/:profileKey/rotate-code", async (c) => {
   if ("response" in found) return found.response;
   const profile = await findProfileByPublisherKey(found.db, publisher.publisherKeyId, c.req.param("profileKey")!);
   if (!profile) return c.json({ error: "not_found" }, 404);
-  const code = await uniqueFriendCode(found.db);
-  await found.db.update(socialProfiles).set({ friendCode: code, updatedAt: new Date() }).where(eq(socialProfiles.id, profile.id)).returning();
+  for (let attempt = 0; ; attempt++) {
+    const code = await uniqueFriendCode(found.db);
+    try {
+      await found.db.update(socialProfiles).set({ friendCode: code, updatedAt: new Date() }).where(eq(socialProfiles.id, profile.id)).returning();
+      break;
+    } catch (e) {
+      if (!uniqueViolationBody(e) || attempt >= 4) throw e;
+    }
+  }
   const row = await findProfileById(found.db, profile.id);
   return c.json(await ownerView(found.db, row!), 200);
 });
@@ -2962,8 +3007,14 @@ app.delete("/v1/social/profiles/:profileKey", async (c) => {
   const profile = await findProfileByPublisherKey(found.db, publisher.publisherKeyId, c.req.param("profileKey")!);
   if (!profile) return c.json({ error: "not_found" }, 404);
   const now = new Date();
-  await found.db.delete(socialProfiles).where(and(eq(socialProfiles.publisherKeyId, publisher.publisherKeyId), eq(socialProfiles.profileKey, profile.profileKey)));
-  await writeHandleHold(found.db, profile.handle, profile.ownerPublicKey, now);
+  // Delete + handle hold land in ONE transaction under the publisher lock:
+  // a concurrent claim must never slip into the gap between them.
+  await found.db.transaction(async (tx) => {
+    const txDb = tx as unknown as SinDb;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`);
+    await txDb.delete(socialProfiles).where(and(eq(socialProfiles.publisherKeyId, publisher.publisherKeyId), eq(socialProfiles.profileKey, profile.profileKey)));
+    await writeHandleHold(txDb, profile.handle, profile.ownerPublicKey, now);
+  });
   return c.json({ ok: true });
 });
 
@@ -3064,6 +3115,7 @@ app.get("/v1/social/profiles/by-code/:code", async (c) => {
   if ("response" in gate) return gate.response;
   const { auth } = gate;
   if (!rateLimiter.allowSocialCodeLookup(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  if (!rateLimiter.allowSocialCodeLookupGlobal("global", new Date())) return c.json({ error: "rate_limited" }, 429);
   const found = requireDb();
   if ("response" in found) return found.response;
   const code = (c.req.param("code") ?? "").trim().toUpperCase();
@@ -3088,7 +3140,7 @@ app.get("/v1/social/friends", async (c) => {
   const mine = publisher ? await findProfileByPublisherKey(found.db, publisher.publisherKeyId, profileKey) : null;
   if (!mine) return c.json({ error: "not_found" }, 404);
   const rows = await found.db.select().from(socialFriendships).where(or(eq(socialFriendships.lowProfileId, mine.id), eq(socialFriendships.highProfileId, mine.id)));
-  const friends: unknown[] = []; const incoming: unknown[] = []; const outgoing: unknown[] = [];
+  const friends: unknown[] = []; const incoming: unknown[] = []; const outgoing: unknown[] = []; const blocked: unknown[] = [];
   for (const f of rows as SocialFriendshipDbRow[]) {
     const otherId = f.lowProfileId === mine.id ? f.highProfileId : f.lowProfileId;
     const other = await findProfileById(found.db, otherId);
@@ -3101,9 +3153,13 @@ app.get("/v1/social/friends", async (c) => {
       if (!view) view = await projected(found.db, other, { previewOnly: true });
       const entry = { friendship_id: f.id, profile: view, created_at: f.createdAt.toISOString() };
       if (f.requesterId === mine.id) outgoing.push(entry); else incoming.push(entry);
+    } else if (f.status === "blocked" && f.blockedById === mine.id) {
+      // The blocker must be able to find the row again to unblock it.
+      const view = await projected(found.db, other, { previewOnly: true });
+      blocked.push({ friendship_id: f.id, profile: view, created_at: f.createdAt.toISOString() });
     }
   }
-  return c.json({ friends, incoming, outgoing });
+  return c.json({ friends, incoming, outgoing, blocked });
 });
 
 app.post("/v1/social/friends/request", async (c) => {
@@ -3123,19 +3179,27 @@ app.post("/v1/social/friends/request", async (c) => {
   const mine = typeof body.profile_key === "string" ? await findProfileByPublisherKey(found.db, publisher.publisherKeyId, body.profile_key) : null;
   if (!mine) return c.json({ error: "not_found" }, 404);
   let target: SocialProfileDbRow | null = null;
-  if (typeof body.target_handle === "string" && body.target_handle) target = await findProfileByHandle(found.db, body.target_handle.trim().toLowerCase());
+  let viaHandle = false;
+  if (typeof body.target_handle === "string" && body.target_handle) { target = await findProfileByHandle(found.db, body.target_handle.trim().toLowerCase()); viaHandle = true; }
   else if (typeof body.target_code === "string" && body.target_code) target = await findProfileByCode(found.db, body.target_code.trim().toUpperCase());
   if (!target) return c.json({ error: "not_found" }, 404);
   if (target.id === mine.id) return c.json({ error: "cannot_friend_self" }, 400);
   const existing = await findFriendshipByPair(found.db, mine.id, target.id);
+  // A handle is a discovery surface for public profiles only: for
+  // code_only / friends_only targets a by-handle request must look exactly
+  // like a request to a handle that does not exist (no existence oracle).
+  // By-code is the intended door for those profiles and works for all.
+  if (!existing && viaHandle && target.visibility !== "public") return c.json({ error: "not_found" }, 404);
   if (existing) {
     if (existing.status === "blocked") return c.json({ error: "blocked" }, 403);
     if (existing.status === "accepted") return c.json({ ok: true, status: "accepted", friendship_id: existing.id });
     if (existing.status === "pending") {
       if (existing.requesterId === mine.id) return c.json({ ok: true, status: "pending", friendship_id: existing.id });
-      // Reciprocal: auto-accept.
+      // Reciprocal: auto-accept, unless EITHER side is at the friend cap —
+      // then the request simply stays pending.
       const myFriends = await countAccepted(found.db, mine.id);
-      if (myFriends >= MAX_FRIENDS) return c.json({ error: "friend_cap_reached", limit: MAX_FRIENDS }, 409);
+      const theirFriends = await countAccepted(found.db, target.id);
+      if (myFriends >= MAX_FRIENDS || theirFriends >= MAX_FRIENDS) return c.json({ ok: true, status: "pending", friendship_id: existing.id });
       await found.db.update(socialFriendships).set({ status: "accepted", updatedAt: new Date() }).where(eq(socialFriendships.id, existing.id)).returning();
       return c.json({ ok: true, status: "accepted", friendship_id: existing.id, auto_accepted: true });
     }
@@ -3149,7 +3213,17 @@ app.post("/v1/social/friends/request", async (c) => {
   const [low, high] = mine.id < target.id ? [mine.id, target.id] : [target.id, mine.id];
   const now = new Date();
   const row = { id: randomUUID(), lowProfileId: low!, highProfileId: high!, requesterId: mine.id, status: "pending", blockedById: null, createdAt: now, updatedAt: now };
-  await found.db.insert(socialFriendships).values(row);
+  try {
+    await found.db.insert(socialFriendships).values(row);
+  } catch (e) {
+    // Lost a race with a concurrent request for the same pair: the row
+    // exists now — answer from its state instead of 500ing.
+    if (!uniqueViolationBody(e)) throw e;
+    const raced = await findFriendshipByPair(found.db, mine.id, target.id);
+    if (!raced) throw e;
+    if (raced.status === "blocked") return c.json({ error: "blocked" }, 403);
+    return c.json({ ok: true, status: raced.status, friendship_id: raced.id });
+  }
   return c.json({ ok: true, status: "pending", friendship_id: row.id }, 201);
 });
 
@@ -3183,6 +3257,12 @@ app.post("/v1/social/friends/respond", async (c) => {
   if (!f || (f.lowProfileId !== mine.id && f.highProfileId !== mine.id)) return c.json({ error: "not_found" }, 404);
   const action = body.action as string;
   if (action === "block") {
+    if (f.status === "blocked") {
+      // blockedById is whoever set the block; the blocked party must never
+      // be able to overwrite it (that would let them unblock themselves).
+      if (f.blockedById === mine.id) return c.json({ ok: true, status: "blocked" });
+      return c.json({ error: "blocked" }, 403);
+    }
     await found.db.update(socialFriendships).set({ status: "blocked", blockedById: mine.id, updatedAt: new Date() }).where(eq(socialFriendships.id, f.id)).returning();
     return c.json({ ok: true, status: "blocked" });
   }
@@ -3194,7 +3274,8 @@ app.post("/v1/social/friends/respond", async (c) => {
     return c.json({ ok: true, status: "declined" });
   }
   const myFriends = await countAccepted(found.db, mine.id);
-  if (myFriends >= MAX_FRIENDS) return c.json({ error: "friend_cap_reached", limit: MAX_FRIENDS }, 409);
+  const theirFriends = await countAccepted(found.db, f.requesterId);
+  if (myFriends >= MAX_FRIENDS || theirFriends >= MAX_FRIENDS) return c.json({ error: "friend_cap_reached", limit: MAX_FRIENDS }, 409);
   await found.db.update(socialFriendships).set({ status: "accepted", updatedAt: new Date() }).where(eq(socialFriendships.id, f.id)).returning();
   return c.json({ ok: true, status: "accepted" });
 });

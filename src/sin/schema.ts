@@ -358,7 +358,7 @@ export const socialProfiles = pgTable(
     uniqueIndex("social_profiles_handle_uq").on(t.handle),
     uniqueIndex("social_profiles_friend_code_uq").on(t.friendCode),
     uniqueIndex("social_profiles_owner_pubkey_uq").on(t.ownerPublicKey),
-    index("social_profiles_visibility_updated_idx").on(t.visibility, t.updatedAt),
+    index("social_profiles_visibility_updated_idx").on(t.visibility, t.updatedAt.desc()),
   ],
 );
 

@@ -14,10 +14,11 @@
  * released when the holding transaction() call ends — the same
  * serialization the production statement provides across isolates.
  * The catalog publish cap takes the same statement (keyed by
- * hashtext(publisherKeyId) in production); the fake's single mutex
- * serializes ALL advisory locks regardless of key, which is
- * strictly stronger than production's per-publisher keying and
- * therefore faithful for the cap's no-overshoot invariant.
+ * hashtext(publisherKeyId) in production); the fake keys its
+ * mutexes by the same hashtext argument, so distinct keys never
+ * block each other (a transaction may hold a publisher lock and a
+ * handle lock at once, as the social flows do) while same-key
+ * acquisitions serialize exactly like production.
  * The mutex is faithful for interleavings driven through the fake's
  * await points; rollback is NOT modeled (a throwing transaction
  * leaves its writes in place — pre-existing limitation, and the
@@ -610,7 +611,16 @@ class InsertQuery {
       const v = rows[0] as unknown as SocialProfileRow;
       const existing = fake.socialProfileRows.find((r) => r.publisherKeyId === v.publisherKeyId && r.profileKey === v.profileKey);
       if (existing && this.updateSet) { Object.assign(existing, this.updateSet); return [{ ...existing }]; }
-      if (!existing) fake.socialProfileRows.push({ ...v });
+      if (!existing) {
+        // Model the real schema's unique indexes: Postgres would raise
+        // 23505 here, and routes map it to a clean 409.
+        for (const [field, constraint] of [["handle", "social_profiles_handle_uq"], ["friendCode", "social_profiles_friend_code_uq"], ["ownerPublicKey", "social_profiles_owner_pubkey_uq"]] as const) {
+          if (fake.socialProfileRows.some((r) => r[field] === v[field])) {
+            throw Object.assign(new Error(`duplicate key value violates unique constraint "${constraint}"`), { code: "23505", constraint });
+          }
+        }
+        fake.socialProfileRows.push({ ...v });
+      }
       return [{ ...(existing ?? v) }];
     }
     if (this.table === socialHoldsTable) {
@@ -628,7 +638,12 @@ class InsertQuery {
       return [{ ...(existing ?? v) }];
     }
     if (this.table === socialFriendshipsTable) {
-      for (const v of rows as unknown as SocialFriendshipRow[]) fake.socialFriendshipRows.push({ ...v });
+      for (const v of rows as unknown as SocialFriendshipRow[]) {
+        if (fake.socialFriendshipRows.some((r) => r.lowProfileId === v.lowProfileId && r.highProfileId === v.highProfileId)) {
+          throw Object.assign(new Error('duplicate key value violates unique constraint "social_friendships_pair_uq"'), { code: "23505", constraint: "social_friendships_pair_uq" });
+        }
+        fake.socialFriendshipRows.push({ ...v });
+      }
       return rows;
     }
     if (this.table === socialBaselinesTable) {
@@ -706,8 +721,8 @@ export class FakeSinDb {
   failSeenBindingInserts = false;
   /** Advisory-lock acquisitions so far (see execute()). */
   advisoryLockAcquisitions = 0;
-  private advisoryLockTail: Promise<void> = Promise.resolve();
-  private advisoryLockRelease: (() => void) | null = null;
+  private advisoryLockTails = new Map<string, Promise<void>>();
+  private advisoryLockReleases: (() => void)[] = [];
 
   constructor(rows: PortalRow[] = []) {
     this.portalRows = rows;
@@ -722,17 +737,21 @@ export class FakeSinDb {
    *  NOT released here. */
   async transaction<T>(fn: (tx: FakeSinDb) => Promise<T>): Promise<T> {
     this.transactions += 1;
-    const heldAtEntry = this.advisoryLockRelease;
+    const heldAtEntry = new Set(this.advisoryLockReleases);
     try {
       return await fn(this);
     } finally {
-      if (
-        this.advisoryLockRelease &&
-        this.advisoryLockRelease !== heldAtEntry
-      ) {
-        this.advisoryLockRelease();
-        this.advisoryLockRelease = null;
-      }
+      // Release every lock acquired during this call (Postgres
+      // xact locks end with the transaction). Identity-based, not
+      // index-based: a concurrent transaction may release its own
+      // locks first, which would shift array positions.
+      this.advisoryLockReleases = this.advisoryLockReleases.filter(
+        (release) => {
+          if (heldAtEntry.has(release)) return true;
+          release();
+          return false;
+        },
+      );
     }
   }
 
@@ -746,15 +765,31 @@ export class FakeSinDb {
    *  transaction ends.) Any other statement is a no-op. */
   async execute(query: unknown): Promise<unknown[]> {
     if (sqlText(query).includes("pg_advisory_xact_lock")) {
+      // Keyed by the lock's argument, like Postgres: two DIFFERENT
+      // keys never block each other, so a transaction may take a
+      // publisher lock and then a handle lock (the social
+      // create/update flows do exactly that). The argument arrives
+      // as a Param (numbers) or a bare string chunk (strings) in
+      // this drizzle version, so both extractors feed the key. One
+      // infidelity remains: taking the SAME key twice inside one
+      // transaction deadlocks here, where Postgres treats it as
+      // re-entrant; no route does that.
+      const key = [
+        ...sqlParams(query).map((v) => String(v)),
+        ...sqlRawStrings(query),
+      ].join("|");
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const previous = this.advisoryLockTail;
-      this.advisoryLockTail = previous.then(() => held);
+      const previous = this.advisoryLockTails.get(key) ?? Promise.resolve();
+      this.advisoryLockTails.set(
+        key,
+        previous.then(() => held),
+      );
       await previous;
       this.advisoryLockAcquisitions += 1;
-      this.advisoryLockRelease = release;
+      this.advisoryLockReleases.push(release);
     }
     return [];
   }

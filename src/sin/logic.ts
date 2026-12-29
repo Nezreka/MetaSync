@@ -722,6 +722,12 @@ export class RequestRateLimiter {
   allowSocialCodeLookup(bucket: string, now: Date): boolean {
     return this.allow("social-code-lookup", bucket, 60_000, 15, now);
   }
+  /** Shared ceiling across ALL callers for by-code lookups: the per-key
+   *  bucket alone is defeatable by rotating portal keys, so a global
+   *  bucket (call with bucket "global") caps aggregate guessing. */
+  allowSocialCodeLookupGlobal(bucket: string, now: Date): boolean {
+    return this.allow("social-code-lookup-global", bucket, 60_000, 600, now);
+  }
   allowFriendRequest(bucket: string, now: Date): boolean {
     return this.allow("friend-request", bucket, HOUR_MS, 20, now);
   }
@@ -2595,7 +2601,7 @@ function validateStatsPeriod(raw: unknown, path: string, maxTracks: number, erro
       for (const k of Object.keys(a)) if (!["mbid","name","play_count","genres"].includes(k)) errors.push(`${p} has unknown field: ${k}`);
       if (!isNonBlankString(a.name, 512)) errors.push(`${p}.name must be a non-empty string`);
       if (a.mbid !== undefined && !isStringWithin(a.mbid, 64)) errors.push(`${p}.mbid must be a string of at most 64 chars`);
-      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0 || a.play_count > 100_000_000) errors.push(`${p}.play_count must be a non-negative integer`);
       if (a.genres !== undefined && (!Array.isArray(a.genres) || a.genres.length > 5 || !a.genres.every((g) => isStringWithin(g, 100)))) errors.push(`${p}.genres must be an array of at most 5 short strings`);
     });
   }
@@ -2611,7 +2617,7 @@ function validateStatsPeriod(raw: unknown, path: string, maxTracks: number, erro
       if (t.recording_mbid !== undefined && !isStringWithin(t.recording_mbid, 64)) errors.push(`${p}.recording_mbid must be a string of at most 64 chars`);
       if (t.release_group_mbid !== undefined && !isStringWithin(t.release_group_mbid, 64)) errors.push(`${p}.release_group_mbid must be a string of at most 64 chars`);
       if (t.duration_ms !== undefined && (typeof t.duration_ms !== "number" || !Number.isInteger(t.duration_ms) || t.duration_ms < 0)) errors.push(`${p}.duration_ms must be a non-negative integer`);
-      if (typeof t.play_count !== "number" || !Number.isInteger(t.play_count) || t.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+      if (typeof t.play_count !== "number" || !Number.isInteger(t.play_count) || t.play_count < 0 || t.play_count > 100_000_000) errors.push(`${p}.play_count must be a non-negative integer`);
     });
   }
   if (raw.top_genres !== undefined) {
@@ -2642,7 +2648,7 @@ export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<st
       if (!isNonBlankString(a.title, 512)) errors.push(`${p}.title must be a non-empty string`);
       if (!isNonBlankString(a.artist, 512)) errors.push(`${p}.artist must be a non-empty string`);
       if (a.release_group_mbid !== undefined && !isStringWithin(a.release_group_mbid, 64)) errors.push(`${p}.release_group_mbid must be a string of at most 64 chars`);
-      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0) errors.push(`${p}.play_count must be a non-negative integer`);
+      if (typeof a.play_count !== "number" || !Number.isInteger(a.play_count) || a.play_count < 0 || a.play_count > 100_000_000) errors.push(`${p}.play_count must be a non-negative integer`);
     });
   }
   if (raw.obscurity_score !== undefined && (typeof raw.obscurity_score !== "number" || !Number.isFinite(raw.obscurity_score) || raw.obscurity_score < 0 || raw.obscurity_score > 100)) errors.push("stats_snapshot.obscurity_score must be a number between 0 and 100");
@@ -2663,6 +2669,7 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     handle = input.handle.trim().toLowerCase();
     if (!SOCIAL_HANDLE_PATTERN.test(handle)) errors.push("handle must match ^[a-z0-9][a-z0-9._-]{2,23}$");
     else if (handle.includes("..") || handle.includes("--")) errors.push("handle must not contain consecutive .. or --");
+    else if (/[._-]$/.test(handle)) errors.push("handle must not end in . _ or -");
     else if (RESERVED_HANDLES.has(handle)) errors.push("handle is reserved");
   }
   if (!isNonBlankString(input.display_name, 64)) errors.push("display_name must be a non-empty string of at most 64 chars");

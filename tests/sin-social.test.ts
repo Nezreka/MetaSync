@@ -410,7 +410,7 @@ describe("social presence and visibility", () => {
     const tokenB = await exchangeForToken(app, RAW_B, nodeB);
     await mustCreate(app, tokenA, nodeA, "vpub", makeOwner(), { handle: "vispub", visibility: "public" });
     await mustCreate(app, tokenA, nodeA, "vcode", makeOwner(), { handle: "viscode", visibility: "code_only" });
-    await mustCreate(app, tokenA, nodeA, "vfriend", makeOwner(), { handle: "visfriend", visibility: "friends_only" });
+    const vfriend = await mustCreate(app, tokenA, nodeA, "vfriend", makeOwner(), { handle: "visfriend", visibility: "friends_only" });
     const viewer = makeOwner();
     await mustCreate(app, tokenB, nodeB, "viewer1", viewer, { handle: "theviewer" });
 
@@ -430,9 +430,13 @@ describe("social presence and visibility", () => {
     const fo = await get("visfriend", "viewer1");
     assert.equal(fo.status, 404);
 
-    // befriend visfriend's owner profile: viewer -> visfriend request, A accepts for visfriend
-    const req = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/request",
+    // befriend visfriend: by-handle requests to a friends_only profile
+    // 404 by design (no existence oracle) — the friend CODE is the door.
+    const byHandle = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/request",
       JSON.stringify({ profile_key: "viewer1", target_handle: "visfriend" }));
+    assert.equal(byHandle.status, 404);
+    const req = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "viewer1", target_code: vfriend.friend_code }));
     assert.equal(req.status, 201);
     const fid = ((await req.json()) as { friendship_id: string }).friendship_id;
     const acc = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/respond",
@@ -574,5 +578,169 @@ describe("social search and baselines", () => {
     assert.equal(got.status, 200);
     assert.equal(got.headers.get("cache-control"), "public, max-age=3600");
     assert.deepEqual(await got.json(), { week: "2026-W52", genre_shares: { rock: 0.5 }, obscurity_bands: { p50: 100 } });
+  });
+});
+
+/* ---------------- hostile-review regressions ---------------- */
+
+describe("social hostile-review regressions", () => {
+  test("block cannot be stolen by the blocked party; blocker sees and can lift it", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const a = await mustCreate(app, tokenA, nodeA, "ha", makeOwner(), { handle: "blocka" });
+    const b = await mustCreate(app, tokenB, nodeB, "hb", makeOwner(), { handle: "blockb" });
+    const req = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "ha", target_handle: "blockb" }));
+    assert.equal(req.status, 201);
+    const fid = ((await req.json()) as { friendship_id: string }).friendship_id;
+    const blk = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/respond",
+      JSON.stringify({ profile_key: "hb", friendship_id: fid, action: "block" }));
+    assert.equal(blk.status, 200);
+    assert.equal(fake.socialFriendshipRows[0]?.blockedById, b.id);
+    // the blocked party tries to steal blockedById via respond-block
+    const steal = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/respond",
+      JSON.stringify({ profile_key: "ha", friendship_id: fid, action: "block" }));
+    assert.equal(steal.status, 403);
+    assert.equal(fake.socialFriendshipRows[0]?.blockedById, b.id);
+    // ... and still cannot delete the row or re-request
+    const del = await tokenCall(app, tokenA, nodeA, "DELETE", `/v1/social/friends/${fid}?profile_key=ha`);
+    assert.equal(del.status, 403);
+    const reReq = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "ha", target_handle: "blockb" }));
+    assert.equal(reReq.status, 403);
+    // blocker finds the row in their blocked list and lifts it
+    const list = await tokenCall(app, tokenB, nodeB, "GET", "/v1/social/friends?profile_key=hb");
+    const listBody = (await list.json()) as { blocked: { friendship_id: string }[] };
+    assert.equal(listBody.blocked.length, 1);
+    assert.equal(listBody.blocked[0]?.friendship_id, fid);
+    const unblk = await tokenCall(app, tokenB, nodeB, "DELETE", `/v1/social/friends/${fid}?profile_key=hb`);
+    assert.equal(unblk.status, 200);
+    assert.equal(fake.socialFriendshipRows.length, 0);
+    const r4 = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "ha", target_handle: "blockb" }));
+    assert.equal(r4.status, 201);
+    void a;
+  });
+
+  test("reclaim: a bad-signature attempt does not burn the nonce", async () => {
+    const { app, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const owner = makeOwner();
+    const wrong = makeOwner();
+    const p = await mustCreate(app, tokenA, nodeA, "burnkey", owner, { handle: "burnsafe" });
+    const profileId = p.id as string;
+    const attempt = (nonce: string, key: KeyObject) => {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const signature = cryptoSign(null, Buffer.from(`reclaim:${profileId}:freshkey:${timestamp}:${nonce}`, "utf8"), key).toString("base64url");
+      return tokenCall(app, tokenB, nodeB, "POST", "/v1/social/profiles/reclaim",
+        JSON.stringify({ profile_id: profileId, owner_public_key: owner.publicB64, new_profile_key: "freshkey", timestamp, nonce, signature }));
+    };
+    const bad = await attempt("nonce-shared-01", wrong.privateKey);
+    assert.equal(bad.status, 403);
+    const good = await attempt("nonce-shared-01", owner.privateKey);
+    assert.equal(good.status, 200, await good.clone().text());
+  });
+
+  test("create: second profile with the same owner key -> 409 owner_key_in_use", async () => {
+    const { app, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const owner = makeOwner();
+    await mustCreate(app, tokenA, nodeA, "own1", owner, { handle: "firstowner" });
+    const second = await createProfile(app, tokenB, nodeB, "own2", owner, { handle: "secondowner" });
+    assert.equal(second.status, 409);
+    assert.equal(((await second.json()) as { error: string }).error, "owner_key_in_use");
+  });
+
+  test("create: a captured create body cannot be replayed under another publisher", async () => {
+    const { app, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const owner = makeOwner();
+    const body = JSON.stringify(profileBody(owner, "cap1", { handle: "captured" }));
+    const first = await tokenCall(app, tokenA, nodeA, "PUT", "/v1/social/profiles/cap1", body);
+    assert.equal(first.status, 201);
+    const del = await tokenCall(app, tokenA, nodeA, "DELETE", "/v1/social/profiles/cap1");
+    assert.equal(del.status, 200);
+    const replay = await tokenCall(app, tokenB, nodeB, "PUT", "/v1/social/profiles/cap1", body);
+    assert.equal(replay.status, 409);
+    assert.equal(((await replay.json()) as { error: string }).error, "create_proof_used");
+  });
+
+  test("friend request: by-handle is not an existence oracle for non-public profiles", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    await mustCreate(app, tokenA, nodeA, "seeker", makeOwner(), { handle: "seeker" });
+    const hidden = await mustCreate(app, tokenB, nodeB, "hid1", makeOwner(), { handle: "hiddenone", visibility: "friends_only" });
+    const codeOnly = await mustCreate(app, tokenB, nodeB, "hid2", makeOwner(), { handle: "codeonlyone", visibility: "code_only" });
+    const byHandle = (handle: string) => tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "seeker", target_handle: handle }));
+    const ghost = await byHandle("nosuchhandle");
+    assert.equal(ghost.status, 404);
+    const h1 = await byHandle("hiddenone");
+    assert.equal(h1.status, 404);
+    const h2 = await byHandle("codeonlyone");
+    assert.equal(h2.status, 404);
+    assert.equal(fake.socialFriendshipRows.length, 0);
+    // by-code is the intended door and works for both
+    const byCode = (code: string) => tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "seeker", target_code: code }));
+    const c1 = await byCode(hidden.friend_code as string);
+    assert.equal(c1.status, 201);
+    const c2 = await byCode(codeOnly.friend_code as string);
+    assert.equal(c2.status, 201);
+    assert.equal(fake.socialFriendshipRows.length, 2);
+  });
+
+  test("friend caps bind on accept paths for BOTH parties", async () => {
+    const { app, fake, nodeA, nodeB } = await setup();
+    const tokenA = await exchangeForToken(app, RAW_A, nodeA);
+    const tokenB = await exchangeForToken(app, RAW_B, nodeB);
+    const a = await mustCreate(app, tokenA, nodeA, "capa", makeOwner(), { handle: "capa" });
+    await mustCreate(app, tokenB, nodeB, "capb", makeOwner(), { handle: "capb" });
+    await mustCreate(app, tokenB, nodeB, "capc", makeOwner(), { handle: "capc" });
+    const aId = a.id as string;
+    // Both requests land BEFORE capa hits the cap (a fresh request to a
+    // capped target is refused 409 at request time by design).
+    const r1 = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "capb", target_handle: "capa" }));
+    assert.equal(r1.status, 201);
+    const fid = ((await r1.json()) as { friendship_id: string }).friendship_id;
+    const r2 = await tokenCall(app, tokenB, nodeB, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "capc", target_handle: "capa" }));
+    assert.equal(r2.status, 201);
+    const now = new Date();
+    for (let i = 0; i < 250; i++) {
+      fake.socialFriendshipRows.push({
+        id: `ghost-${i}`, lowProfileId: aId < `ghost-p-${i}` ? aId : `ghost-p-${i}`,
+        highProfileId: aId < `ghost-p-${i}` ? `ghost-p-${i}` : aId,
+        requesterId: aId, status: "accepted", blockedById: null, createdAt: now, updatedAt: now,
+      });
+    }
+    // capa responds accept -> 409 (capa at cap; the accept path checks
+    // BOTH parties, not just the requester)
+    const acc = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/respond",
+      JSON.stringify({ profile_key: "capa", friendship_id: fid, action: "accept" }));
+    assert.equal(acc.status, 409);
+    // reciprocal auto-accept also stays pending while capa is at cap
+    const r3 = await tokenCall(app, tokenA, nodeA, "POST", "/v1/social/friends/request",
+      JSON.stringify({ profile_key: "capa", target_handle: "capc" }));
+    assert.equal(r3.status, 200);
+    assert.equal(((await r3.json()) as { status: string }).status, "pending");
+  });
+
+  test("validation: trailing-separator handles and unbounded nested play_count rejected", () => {
+    const owner = makeOwner();
+    const base = (h: string) => validateSocialProfilePublish({ handle: h, display_name: "X", owner_public_key: owner.publicB64 });
+    assert.equal(base("trailing.").ok, false);
+    assert.equal(base("trailing-").ok, false);
+    assert.equal(base("trailing_").ok, false);
+    assert.equal(base("fine.name-1").ok, true);
+    const bigCount = validateSocialProfilePublish({ handle: "abc", display_name: "X", owner_public_key: owner.publicB64,
+      stats_snapshot: { period_30d: { top_artists: [{ name: "A", play_count: 100_000_001 }] } } });
+    assert.equal(bigCount.ok, false);
   });
 });
