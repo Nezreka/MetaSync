@@ -20,6 +20,7 @@ from flask import Flask, abort, flash, redirect, render_template, request, sessi
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import __version__
+from .hear import HearError
 from .meta import enrichment as enrichment_view
 from .service import NodeService, PairingError, PairingRateLimited, check_pool_url
 
@@ -29,6 +30,8 @@ MACHINE_POST_PATHS = frozenset({
     "/local/handoff/pool-key", "/local/disconnect",
     "/local/meta/preview", "/local/meta/query",
     "/local/catalog/publish", "/local/catalog/unpublish",
+    "/local/hear/ingest", "/local/hear/remove",
+    "/local/hear/config", "/local/hear/identify",
     "/local/social/profile", "/local/social/profile/reclaim",
     "/local/social/profile/rotate-code", "/local/social/presence",
     "/local/social/friends/request", "/local/social/friends/respond",
@@ -375,6 +378,43 @@ def create_app(service: NodeService) -> Flask:
         )
         return payload, status
 
+    # -- Hear (song identification): SoulSync ingests the fp v1
+    # blobs it computed and asks identifications through here; the
+    # node stores, matches, answers and merges (design-hear.md).
+    @app.post("/local/hear/ingest")
+    @local_key_required
+    def local_hear_ingest():
+        try:
+            return service.hear_ingest(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
+    @app.post("/local/hear/remove")
+    @local_key_required
+    def local_hear_remove():
+        try:
+            return service.hear_remove(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
+    @app.get("/local/hear/status")
+    @local_key_required
+    def local_hear_status():
+        return service.hear_status()
+
+    @app.post("/local/hear/config")
+    @local_key_required
+    def local_hear_config():
+        return service.hear_config(_json_body())
+
+    @app.post("/local/hear/identify")
+    @local_key_required
+    def local_hear_identify():
+        try:
+            return service.hear_identify(_json_body())
+        except HearError as err:
+            return {"ok": False, "error": str(err)}, 400
+
     @app.post("/local/social/profile")
     @local_key_required
     def local_social_profile_publish():
@@ -633,6 +673,40 @@ def create_app(service: NodeService) -> Flask:
             connected=bool(current.get("url") and current.get("api_key")),
             status=service.status(),
             local_key_once=session.pop("local_api_key_once", None),
+        )
+
+    @app.route("/settings/hear", methods=["GET", "POST"])
+    @login_required
+    def hear_settings():
+        # The Hear folder setting is owned by this UI (SoulSync's
+        # settings write only the answering toggle, through
+        # /local/hear/config). The storage readout rides along, per
+        # the design: folder and storage-used are shown together.
+        if request.method == "POST":
+            action = request.form.get("action", "")
+            if action == "move":
+                try:
+                    service.set_hear_data_dir(
+                        request.form.get("hear_data_dir", ""))
+                    flash("Hear store moved. Fingerprints now live in "
+                          f"{service.hear_status()['data_dir']}.", "ok")
+                except Exception as err:  # noqa: BLE001 - shown, not hidden
+                    flash(f"Move failed ({err}). The store is still "
+                          "serving from the old folder.", "error")
+            elif action == "answering":
+                store.settings["hear_answering"] = \
+                    request.form.get("hear_answering") == "on"
+                store.save_settings()
+                service.sync_relay_client()
+                flash("Hear answering is now "
+                      f"{'ON' if store.settings['hear_answering'] else 'OFF'}.",
+                      "ok")
+            return redirect(url_for("hear_settings"))
+        return render_template(
+            "hear.html",
+            hear=service.hear_status(),
+            hear_data_dir_setting=store.settings.get("hear_data_dir") or "",
+            default_dir=str(store.dir),
         )
 
     @app.route("/pools", methods=["GET", "POST"])
