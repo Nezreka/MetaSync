@@ -225,6 +225,16 @@ def create_app(service: NodeService) -> Flask:
             "expires_at": pairing.get("expires_at"),
         }
 
+    @app.get("/api/hear-activity")
+    @login_required
+    def hear_activity():
+        # The Hear page's live poll. A UI-session route like the
+        # other /api polls (report-job, pairing-status), NOT a
+        # /local route: the browser never holds the local API key,
+        # and this payload is the node's own activity, for the
+        # node's own admin.
+        return service.hear_activity()
+
     @app.post("/local-keys/regenerate")
     @login_required
     def local_key_regenerate():
@@ -704,7 +714,10 @@ def create_app(service: NodeService) -> Flask:
             return redirect(url_for("hear_settings"))
         return render_template(
             "hear.html",
-            hear=service.hear_status(),
+            # hear_activity is hear_status plus the live feed, so
+            # the page's first paint already shows recent events;
+            # the poll then keeps it current without a reload.
+            hear=service.hear_activity(),
             hear_data_dir_setting=store.settings.get("hear_data_dir") or "",
             default_dir=str(store.dir),
         )

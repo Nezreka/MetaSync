@@ -33,7 +33,8 @@ import shutil
 import sqlite3
 import struct
 import threading
-from collections import Counter
+import time
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -171,6 +172,56 @@ def clears_acceptance(best: int, second_best: int) -> bool:
     return best >= MIN_SCORE and best - second_best >= MIN_MARGIN
 
 
+# -- recent activity (the node's live Hear page) -------------------------
+
+
+class HearActivity:
+    """A small in-memory ring of recent Hear events, feeding the
+    node UI's live Hear page. Never persisted: a restart starts it
+    empty and nothing here is written anywhere. Recording must
+    never break the work it observes, so record() swallows its own
+    failures and every seam treats it as fire-and-forget."""
+
+    MAX_EVENTS = 25
+
+    def __init__(self, max_events: int = MAX_EVENTS):
+        self._lock = threading.Lock()
+        self._events: deque[dict[str, Any]] = deque(maxlen=max_events)
+        self._ingest_times: deque[float] = deque(maxlen=4096)
+
+    def record(self, kind: str, **fields: Any) -> None:
+        try:
+            event: dict[str, Any] = {"kind": str(kind)}
+            for key, value in fields.items():
+                if value is not None:
+                    event[key] = value
+            with self._lock:
+                # The timestamp is taken inside the lock so it is
+                # in append order: the pace prune reads the ingest
+                # timestamps oldest-first and assumes they ascend.
+                event["at"] = time.time()
+                self._events.append(event)
+                if kind == "ingest":
+                    self._ingest_times.append(event["at"])
+        except Exception:  # noqa: BLE001 - observing must never break the work
+            pass
+
+    def events(self) -> list[dict[str, Any]]:
+        """The ring's events, newest first."""
+        with self._lock:
+            return [dict(event) for event in reversed(self._events)]
+
+    def ingests_last_minute(self, now: float | None = None) -> int:
+        """Ingests inside the last 60 seconds — the live page's
+        pace readout. Timestamps older than the window are pruned
+        on the way through."""
+        now = time.time() if now is None else now
+        with self._lock:
+            while self._ingest_times and now - self._ingest_times[0] > 60:
+                self._ingest_times.popleft()
+            return len(self._ingest_times)
+
+
 # -- the store ------------------------------------------------------------
 
 
@@ -210,6 +261,11 @@ class HearStore:
         self.dir = Path(data_dir)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        # Recent-activity ring for the live Hear page. It lives on
+        # the store because every recording seam already holds the
+        # store; it is process memory only and survives a folder
+        # move (move_to mutates this instance in place).
+        self.activity = HearActivity()
 
     @property
     def path(self) -> Path:
@@ -306,6 +362,9 @@ class HearStore:
                     " VALUES (?, ?, ?, ?)",
                     [(h, track_id, o, format_version)
                      for h, o in zip(hashes, offsets)])
+        self.activity.record(
+            "ingest", title=title, artist=artist,
+            bytes=len(blob), landmarks=len(hashes))
         return {"track_id": track_id, "landmarks": len(hashes),
                 "blob_digest": digest}
 
@@ -314,6 +373,12 @@ class HearStore:
             conn = self._connection(create=False)
             if conn is None:
                 return False
+            # The identity is read before the delete so the live
+            # page can say WHAT went away, not just that something did.
+            row = conn.execute(
+                "SELECT title, artist FROM blobs WHERE track_id = ?"
+                " AND format_version = ?",
+                (track_id, format_version)).fetchone()
             with conn:
                 cur = conn.execute(
                     "DELETE FROM blobs WHERE track_id = ?"
@@ -323,7 +388,13 @@ class HearStore:
                     "DELETE FROM index_entries WHERE track_id = ?"
                     " AND format_version = ?",
                     (track_id, format_version))
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+            if removed:
+                self.activity.record(
+                    "remove", track_id=track_id,
+                    title=row[0] if row else None,
+                    artist=row[1] if row else None)
+            return removed
 
     # -- reads ----------------------------------------------------------
 
@@ -539,8 +610,17 @@ class HearResponder:
             hit = store.match(blob)
         except HearError:
             return []
+        # Only an ask the node actually ran the matcher on counts
+        # for the live page: the silences above (answering off,
+        # wrong format, leech mode, malformed) were never answered
+        # asks, so they are not recorded as misses.
         if hit is None:
+            store.activity.record("relay", result="miss")
             return []
+        store.activity.record(
+            "relay", result="hit",
+            title=hit["recording"].get("title"),
+            artist=hit["recording"].get("artist"))
         return [{
             "kind": "identify",
             "format_version": FORMAT_VERSION,
