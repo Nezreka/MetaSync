@@ -40,6 +40,7 @@ import threading
 import time
 import zlib
 from collections import Counter, deque
+from itertools import groupby, zip_longest
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -392,12 +393,18 @@ class HearStore:
     Layout v1 (legacy): one row per landmark in `index_entries`.
     A v1 file is converted on first open — the v2 file is built
     beside it, self-checked (track count, landmark count, every
-    blob's digest, the postings total), and swapped in atomically;
+    blob's digest, and the postings' full content rebuilt from the
+    blobs and compared entry for entry), and swapped in atomically;
     the v1 file stays intact and serving through the legacy paths
     below whenever conversion cannot complete, and an interrupted
     swap is recovered on the next open. The stored blobs are the
     only copies of a library's fingerprints; nothing in the
     conversion ever writes to the v1 file.
+
+    One store instance per folder per process is the operating
+    assumption (NodeService holds a singleton): conversion and
+    swap recovery are not interlocked across instances or
+    processes pointed at the same folder.
     """
 
     def __init__(self, data_dir: str | Path):
@@ -551,9 +558,10 @@ class HearStore:
 
         * main missing, backup present: the swap died between the
           renames; the backup is the only store — put it back.
-        * main missing, backup missing, build present: only the
-          verified build survives; it was self-checked before the
-          swap began, so promote it.
+        * main missing, backup missing, build present: the build
+          is all that survives. It is promoted only after passing
+          the full conversion self-check against its own rows —
+          a partial build that merely has the v2 shape stays put.
         * main present and readable (either layout), backup
           present: the live file is the truth (a completed swap, or
           a rolled-back one); the backup is a stale copy — drop it.
@@ -569,19 +577,43 @@ class HearStore:
                     if src.exists():
                         os.replace(src, Path(str(self.path) + suffix))
             elif not self.path.exists() and tmp.exists() \
-                    and self._peek_layout(tmp) == STORE_LAYOUT_VERSION:
+                    and self._build_file_is_sound(tmp):
                 os.replace(tmp, self.path)
             if self.path.exists() and bak.exists() \
                     and self._peek_layout(self.path) is not None:
                 for suffix in _FILE_SUFFIXES:
                     self._sidecar(_BAK_SUFFIX, suffix).unlink(
                         missing_ok=True)
-            # A build file that was not just promoted into place is
-            # an unfinished conversion; it holds nothing the store
-            # (or its backup, already handled above) lacks.
-            tmp.unlink(missing_ok=True)
+            if self.path.exists():
+                # A build file that was not just promoted into
+                # place is an unfinished conversion; it holds
+                # nothing the store lacks. (When no live store
+                # exists it is left alone: unsound or not, it may
+                # be all that remains, and this is not the place
+                # to destroy it.)
+                tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+    def _build_file_is_sound(self, tmp: Path) -> bool:
+        """Whether a leftover conversion build passes the full
+        self-check against its OWN track rows: marker, digests,
+        and postings content rebuilt from its blobs. Recovery
+        promotes a build only on this — the v2 shape alone (a
+        partial build has it too) proves nothing."""
+        try:
+            conn = sqlite3.connect(str(tmp), check_same_thread=False)
+            try:
+                meta = conn.execute(
+                    "SELECT track_id, format_version, recording_mbid,"
+                    " title, artist, album, duration_s, provider_ids,"
+                    " blob_digest, landmark_count FROM tracks"
+                    " ORDER BY int_id").fetchall()
+            finally:
+                conn.close()
+            return self._check_v2_file(tmp, meta)
+        except Exception:  # noqa: BLE001 - unsound is an answer here
+            return False
 
     def _convert_v1_to_v2(self) -> bool:
         """Rebuild the v1 store at self.path in the v2 layout and
@@ -706,11 +738,16 @@ class HearStore:
 
     def _check_v2_file(self, tmp: Path, meta: list[tuple]) -> bool:
         """The conversion self-check, over the built file: the
-        layout marker is v2; the track rows are exactly the v1 rows
-        (identity, digest, landmark count, in id order); every
+        layout marker is v2; the track rows are exactly the source
+        rows (identity, digest, landmark count, in id order); every
         stored blob decompresses to bytes matching its digest; and
-        the packed postings decode to exactly the v1 landmark
-        total. Anything less and the v1 store keeps serving."""
+        the packed postings contain EXACTLY the landmarks those
+        verified blobs decode to — rebuilt into a temp table and
+        compared against the stored postings entry for entry, in
+        (hash, int_id, offset) order. A totals-only check would
+        bless a build that redistributed landmarks across hashes;
+        this one cannot. Anything less and the v1 store keeps
+        serving."""
         conn = sqlite3.connect(str(tmp), check_same_thread=False)
         try:
             if self._detect_layout(conn) != STORE_LAYOUT_VERSION:
@@ -722,15 +759,50 @@ class HearStore:
                 " ORDER BY int_id").fetchall()
             if [tuple(r) for r in rows] != [tuple(r) for r in meta]:
                 return False
-            total = 0
-            for blob, digest in conn.execute(
-                    "SELECT blob, blob_digest FROM tracks"):
-                if blob_sha256(zlib.decompress(bytes(blob))) != \
-                        str(digest).lower():
+            conn.execute(
+                "CREATE TEMP TABLE expected ("
+                " hash INTEGER NOT NULL, int_id INTEGER NOT NULL,"
+                " offset INTEGER NOT NULL)")
+            for int_id, blob, digest, count in conn.execute(
+                    "SELECT int_id, blob, blob_digest, landmark_count"
+                    " FROM tracks ORDER BY int_id"):
+                raw = zlib.decompress(bytes(blob))
+                if blob_sha256(raw) != str(digest).lower():
                     return False
-            for (data,) in conn.execute("SELECT data FROM postings"):
-                total += len(_decode_postings(bytes(data)))
-            return total == sum(int(r[9]) for r in meta)
+                hashes, offsets = decode_blob(raw)
+                if len(hashes) != int(count):
+                    return False
+                conn.executemany(
+                    "INSERT INTO expected (hash, int_id, offset)"
+                    " VALUES (?, ?, ?)",
+                    [(h, int_id, o) for h, o in zip(hashes, offsets)])
+            conn.commit()
+            # Walk both sides grouped by hash, in the same order:
+            # the expected triples stream out of the sort, the
+            # stored postings decode row by row. Every group must
+            # be identical, and both sides must end together.
+            expected_groups = groupby(
+                conn.execute(
+                    "SELECT hash, int_id, offset FROM expected"
+                    " ORDER BY hash, int_id, offset"),
+                key=lambda r: r[0])
+            stored_rows = conn.execute(
+                "SELECT hash, data FROM postings ORDER BY hash")
+            pairs = zip_longest(stored_rows, expected_groups,
+                                fillvalue=None)
+            for stored_row, expected_group in pairs:
+                if stored_row is None or expected_group is None:
+                    return False  # one side ran out: hash sets differ
+                h, data = stored_row
+                e_hash, e_rows = expected_group
+                if h != e_hash:
+                    return False
+                if [(int(iid), int(off)) for _h, iid, off in e_rows] != \
+                        _decode_postings(bytes(data)):
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - a check that cannot run fails
+            return False
         finally:
             conn.close()
 
@@ -897,11 +969,7 @@ class HearStore:
                 (track_id, format_version)).fetchone()
             if row is not None:
                 int_id = int(row[0])
-                old_hashes, old_offsets = decode_blob(
-                    zlib.decompress(bytes(row[1])))
-                self._apply_postings(
-                    conn, int_id,
-                    _group_landmarks(old_hashes, old_offsets), strip=True)
+                self._strip_track_postings(conn, int_id, bytes(row[1]))
             else:
                 int_id = int(conn.execute(
                     "SELECT COALESCE(MAX(int_id), 0) + 1 FROM tracks"
@@ -950,6 +1018,43 @@ class HearStore:
             "INSERT OR REPLACE INTO postings (hash, data) VALUES (?, ?)",
             upserts)
         conn.executemany("DELETE FROM postings WHERE hash = ?", deletes)
+
+    def _strip_track_postings(self, conn: sqlite3.Connection,
+                              int_id: int, stored_blob: bytes) -> None:
+        """Remove one track's postings. The fast path learns the
+        track's landmarks from its stored blob; if that blob can
+        no longer be read (post-conversion corruption), fall back
+        to scanning the whole index for the track's pairs — slow,
+        but a corrupt blob must never wedge remove/re-ingest for
+        its track, which are exactly the operations that repair
+        corruption. Caller holds the transaction."""
+        try:
+            hashes, offsets = decode_blob(zlib.decompress(stored_blob))
+        except Exception:  # noqa: BLE001 - unreadable blob: scan instead
+            self._strip_postings_by_scan(conn, int_id)
+            return
+        self._apply_postings(
+            conn, int_id, _group_landmarks(hashes, offsets), strip=True)
+
+    def _strip_postings_by_scan(self, conn: sqlite3.Connection,
+                                int_id: int) -> None:
+        """Drop one track's pairs from every postings row. The
+        scan completes before any write lands, so the cursor never
+        iterates a table being rewritten under it."""
+        actions: list[tuple[int, bytes | None]] = []
+        for h, data in conn.execute("SELECT hash, data FROM postings"):
+            pairs = _decode_postings(bytes(data))
+            kept = [p for p in pairs if p[0] != int_id]
+            if len(kept) != len(pairs):
+                actions.append(
+                    (h, _encode_postings(kept) if kept else None))
+        for h, data in actions:
+            if data is None:
+                conn.execute("DELETE FROM postings WHERE hash = ?", (h,))
+            else:
+                conn.execute(
+                    "UPDATE postings SET data = ? WHERE hash = ?",
+                    (data, h))
 
     @staticmethod
     def _fetch_postings(conn: sqlite3.Connection,
@@ -1007,11 +1112,8 @@ class HearStore:
         if row is None:
             return False
         int_id = int(row[0])
-        hashes, offsets = decode_blob(zlib.decompress(bytes(row[1])))
         with conn:
-            self._apply_postings(
-                conn, int_id, _group_landmarks(hashes, offsets),
-                strip=True)
+            self._strip_track_postings(conn, int_id, bytes(row[1]))
             cur = conn.execute(
                 "DELETE FROM tracks WHERE int_id = ?", (int_id,))
         removed = cur.rowcount > 0
@@ -1116,6 +1218,18 @@ class HearStore:
                 bytes_used += Path(str(self.path) + suffix).stat().st_size
             except OSError:
                 pass
+        # Conversion sidecars still beside the store are real
+        # on-disk footprint too (a backup whose cleanup failed is
+        # ~a second store until the next open settles it); leaving
+        # them out would under-report exactly when the disk is
+        # fullest.
+        for marker in (_BAK_SUFFIX, _TMP_SUFFIX):
+            for suffix in _FILE_SUFFIXES:
+                try:
+                    bytes_used += self._sidecar(marker, suffix) \
+                        .stat().st_size
+                except OSError:
+                    pass
         return {"tracks": int(tracks), "landmarks": int(landmarks),
                 "bytes_used": bytes_used}
 
@@ -1142,12 +1256,29 @@ class HearStore:
         location — rolling back to a folder missing its main file
         would reopen an empty store and orphan the data that did
         move. (The main file is copied and unlinked first, so any
-        completed move always has it.)"""
+        completed move always has it.)
+
+        An interrupted conversion swap is settled FIRST, before
+        anything is copied: if a crash left the only copy of the
+        store at the .v1bak path, copying just the main trio would
+        'succeed' while stranding it in the old folder. Recovery
+        runs up front, and a swap state that still cannot be
+        settled is refused outright, never silently left behind."""
         new_dir = Path(new_dir)
         with self._lock:
             old_dir = self.dir
             if new_dir.resolve() == old_dir.resolve():
                 return
+            self.close()
+            self._recover_interrupted_swap()
+            if self._sidecar(_BAK_SUFFIX).exists() or (
+                    not self.path.exists()
+                    and self._sidecar(_TMP_SUFFIX).exists()):
+                raise HearError(
+                    "the fingerprint store has an unfinished"
+                    " conversion beside it that could not be settled;"
+                    " refusing to move it — open the store once and"
+                    " try the move again")
             suffixes = ("", "-wal", "-shm")
             for suffix in suffixes:
                 dst = Path(str(new_dir / DB_FILENAME) + suffix)
@@ -1156,7 +1287,6 @@ class HearStore:
                     raise HearError(
                         "the destination folder already holds a hear"
                         f" store ({dst.name}); refusing to overwrite it")
-            self.close()
             # Per-file state, updated in place as the move progresses
             # so the failure path knows exactly how far it got:
             # {"src", "dst", "copied", "unlinked"}.
