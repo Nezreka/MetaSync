@@ -11,7 +11,10 @@ Storage is one SQLite file (`hear.sqlite3`) in the Hear data folder
 (default: the node's state dir; a node setting can point it elsewhere,
 see NodeService.hear_data_dir). Like the metadata claims store it is
 created lazily — a node that never ingests a fingerprint never gets
-the file. The blob format is the frozen fp v1 format (P0): a 12-byte
+the file. The store's internal layout is versioned (see HearStore):
+layout v2 packs the index and compresses the stored blobs; a layout
+v1 file is converted in place on first open, and keeps serving if
+the conversion cannot complete. The blob format is the frozen fp v1 format (P0): a 12-byte
 header (magic FPV1, version 1, uint32 count) plus 8 bytes per landmark
 (uint32 hash, uint32 anchor offset in hops), sorted by (offset, hash).
 The index layout is a local implementation detail; the matcher is
@@ -28,12 +31,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import struct
 import threading
 import time
+import zlib
 from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -225,7 +230,18 @@ class HearActivity:
 # -- the store ------------------------------------------------------------
 
 
-_SCHEMA = """
+STORE_LAYOUT_VERSION = 2
+
+# Conversion sidecars, next to the store file: the v2 build lands in
+# hear.sqlite3.v2tmp first and is renamed over hear.sqlite3 only
+# after a full self-check; the v1 file it replaces spends the swap
+# as hear.sqlite3.v1bak so an interrupted swap can be rolled back
+# or cleaned up on the next open.
+_TMP_SUFFIX = ".v2tmp"
+_BAK_SUFFIX = ".v1bak"
+_FILE_SUFFIXES = ("", "-wal", "-shm")
+
+_V1_SCHEMA = """
 CREATE TABLE IF NOT EXISTS blobs (
     track_id TEXT NOT NULL,
     format_version INTEGER NOT NULL,
@@ -250,17 +266,150 @@ CREATE INDEX IF NOT EXISTS idx_hear_hash ON index_entries (hash);
 CREATE INDEX IF NOT EXISTS idx_hear_track ON index_entries (track_id);
 """
 
+_V2_SCHEMA = """
+CREATE TABLE IF NOT EXISTS store_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracks (
+    int_id INTEGER PRIMARY KEY,
+    track_id TEXT NOT NULL,
+    format_version INTEGER NOT NULL,
+    recording_mbid TEXT,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT,
+    duration_s REAL,
+    provider_ids TEXT NOT NULL DEFAULT '{}',
+    blob BLOB NOT NULL,
+    blob_digest TEXT NOT NULL,
+    landmark_count INTEGER NOT NULL,
+    UNIQUE (track_id, format_version)
+);
+CREATE TABLE IF NOT EXISTS postings (
+    hash INTEGER PRIMARY KEY,
+    data BLOB NOT NULL
+);
+"""
+
+
+# -- packed postings codec ------------------------------------------------
+#
+# One postings row per distinct hash; the value packs that hash's
+# (track, offset) pairs as varints: an entry count, then per entry a
+# varint delta of the integer track id (entries are sorted by
+# (int_id, offset), so deltas are >= 0) and a varint anchor offset.
+# A landmark costs ~2 varints (~3-5 B) in the index instead of a
+# full table row plus two B-tree index entries (~60 B measured in
+# the v1 layout — see hear-build/p1-packed/RESULTS.md).
+
+
+def _enc_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _dec_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            raise HearError("packed postings are truncated")
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _encode_postings(pairs: list[tuple[int, int]]) -> bytes:
+    """pairs sorted by (int_id, offset)."""
+    out = bytearray()
+    out += _enc_varint(len(pairs))
+    prev = 0
+    for int_id, off in pairs:
+        out += _enc_varint(int_id - prev)
+        prev = int_id
+        out += _enc_varint(off)
+    return bytes(out)
+
+
+def _decode_postings(buf: bytes) -> list[tuple[int, int]]:
+    n, pos = _dec_varint(buf, 0)
+    out: list[tuple[int, int]] = []
+    prev = 0
+    for _ in range(n):
+        delta, pos = _dec_varint(buf, pos)
+        off, pos = _dec_varint(buf, pos)
+        prev += delta
+        out.append((prev, off))
+    return out
+
+
+def _group_landmarks(
+        hashes: list[int], offsets: list[int]) -> dict[int, list[int]]:
+    """hash -> [offsets ascending]. The blob is sorted by
+    (offset, hash), so per-hash offset lists come out sorted."""
+    grouped: dict[int, list[int]] = {}
+    for h, o in zip(hashes, offsets):
+        grouped.setdefault(h, []).append(o)
+    return grouped
+
+
+def _layout_of_tables(tables: set[str]) -> int | None:
+    """Which store layout a set of table names describes: the v2
+    marker tables, the v1 blobs table, or None for a file with no
+    hear tables at all (an empty file — a crashed first create)."""
+    if "tracks" in tables and "postings" in tables:
+        return STORE_LAYOUT_VERSION
+    if "blobs" in tables:
+        return 1
+    return None
+
 
 class HearStore:
-    """Blobs + inverted index in one SQLite file in the Hear data
-    folder. Thread-safe (one connection, one lock — the node's usual
-    shape). Constructing the store does NOT create the file; the first
-    write does (the meta_claims.sqlite3 precedent)."""
+    """Fingerprints + the index the matcher votes over, in one
+    SQLite file in the Hear data folder. Thread-safe (one
+    connection, one lock — the node's usual shape). Constructing
+    the store does NOT create the file; the first write does (the
+    meta_claims.sqlite3 precedent).
+
+    Layout v2 (current): one row per track in `tracks` — the blob
+    zlib-compressed (blob_digest still names the RAW blob; it is
+    the contract digest) — plus `postings`, the packed inverted
+    index above. Measured against v1 on real fingerprints: ~188 KB
+    per track against ~634 KB, and match latency ~19x better with
+    identical answers (hear-build/p1-packed/RESULTS.md).
+
+    Layout v1 (legacy): one row per landmark in `index_entries`.
+    A v1 file is converted on first open — the v2 file is built
+    beside it, self-checked (track count, landmark count, every
+    blob's digest, the postings total), and swapped in atomically;
+    the v1 file stays intact and serving through the legacy paths
+    below whenever conversion cannot complete, and an interrupted
+    swap is recovered on the next open. The stored blobs are the
+    only copies of a library's fingerprints; nothing in the
+    conversion ever writes to the v1 file.
+    """
 
     def __init__(self, data_dir: str | Path):
         self.dir = Path(data_dir)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        # The layout of the open connection (STORE_LAYOUT_VERSION
+        # or 1); None while no connection is open.
+        self._layout: int | None = None
+        # v2 only: the int_ids match() may vote on (rows at the
+        # current fp FORMAT_VERSION), rebuilt lazily after a write.
+        self._match_ids: frozenset[int] | None = None
         # Recent-activity ring for the live Hear page. It lives on
         # the store because every recording seam already holds the
         # store; it is process memory only and survives a folder
@@ -274,14 +423,76 @@ class HearStore:
     def exists(self) -> bool:
         return self.path.exists()
 
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            self._layout = None
+            self._match_ids = None
+
+    # -- opening, layout detection, conversion ---------------------------
+
     def _connection(self, create: bool) -> sqlite3.Connection | None:
         if self._conn is not None:
             return self._conn
-        if not create and not self.path.exists():
-            return None
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self._recover_interrupted_swap()
+        if not self.path.exists():
+            if not create:
+                return None
+            self.dir.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), check_same_thread=False)
+            self._init_v2(conn)
+            self._conn = conn
+            self._layout = STORE_LAYOUT_VERSION
+            return conn
         conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        conn.executescript(_SCHEMA)
+        layout = self._detect_layout(conn)
+        if layout == STORE_LAYOUT_VERSION:
+            self._conn = conn
+            self._layout = STORE_LAYOUT_VERSION
+            return conn
+        if layout is None:
+            # No hear tables: an empty file (a crashed first
+            # create leaves one). Initialise it as v2 in place.
+            self._init_v2(conn)
+            self._conn = conn
+            self._layout = STORE_LAYOUT_VERSION
+            return conn
+        # A v1 store. Convert it if we can; then serve whatever
+        # layout the file actually has afterwards — v2 when the
+        # conversion landed, v1 (through the legacy paths) when
+        # anything about it failed.
+        conn.close()
+        self._convert_v1_to_v2()
+        conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        layout = self._detect_layout(conn)
+        if layout == STORE_LAYOUT_VERSION:
+            self._conn = conn
+            self._layout = STORE_LAYOUT_VERSION
+            return conn
+        if layout is None:
+            self._init_v2(conn)
+            self._conn = conn
+            self._layout = STORE_LAYOUT_VERSION
+            return conn
+        self._init_v1(conn)
+        self._conn = conn
+        self._layout = 1
+        return conn
+
+    @staticmethod
+    def _init_v2(conn: sqlite3.Connection) -> None:
+        conn.executescript(_V2_SCHEMA)
+        conn.execute(
+            "INSERT OR REPLACE INTO store_meta (key, value)"
+            " VALUES ('layout_version', ?)",
+            (str(STORE_LAYOUT_VERSION),))
+        conn.commit()
+
+    @staticmethod
+    def _init_v1(conn: sqlite3.Connection) -> None:
+        conn.executescript(_V1_SCHEMA)
         # Stores created before the format_version column landed on
         # index_entries (L7: removal is scoped per version) get it
         # in place; existing rows are all v1 by construction.
@@ -292,14 +503,292 @@ class HearStore:
                 "ALTER TABLE index_entries ADD COLUMN"
                 " format_version INTEGER NOT NULL DEFAULT 1")
         conn.commit()
-        self._conn = conn
-        return conn
 
-    def close(self) -> None:
-        with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+    @staticmethod
+    def _detect_layout(conn: sqlite3.Connection) -> int | None:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        layout = _layout_of_tables(tables)
+        if layout == STORE_LAYOUT_VERSION and "store_meta" in tables:
+            row = conn.execute(
+                "SELECT value FROM store_meta"
+                " WHERE key = 'layout_version'").fetchone()
+            if row is not None:
+                try:
+                    version = int(row[0])
+                except (TypeError, ValueError):
+                    version = -1
+                if version != STORE_LAYOUT_VERSION:
+                    # A store written by a NEWER node: this build
+                    # must not guess at its layout.
+                    raise HearError(
+                        f"hear store layout version {row[0]!r} is not"
+                        " readable by this node")
+        return layout
+
+    @staticmethod
+    def _peek_layout(path: Path) -> int | None:
+        """The layout of a store file, or None when it cannot be
+        read as one at all. Used by swap recovery, which runs
+        before any connection is open."""
+        try:
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            try:
+                return HearStore._detect_layout(conn)
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 - unreadable is an answer here
+            return None
+
+    def _sidecar(self, suffix: str, file_suffix: str = "") -> Path:
+        return Path(str(self.path) + suffix + file_suffix)
+
+    def _recover_interrupted_swap(self) -> None:
+        """Put the store file back into a sane state after a crash
+        anywhere inside a conversion swap. The swap renames the v1
+        trio to .v1bak, then renames the verified v2 build over the
+        store path, then deletes the backup — so:
+
+        * main missing, backup present: the swap died between the
+          renames; the backup is the only store — put it back.
+        * main missing, backup missing, build present: only the
+          verified build survives; it was self-checked before the
+          swap began, so promote it.
+        * main present and readable (either layout), backup
+          present: the live file is the truth (a completed swap, or
+          a rolled-back one); the backup is a stale copy — drop it.
+        * a leftover build file next to a live store is an
+          unfinished conversion; it holds nothing the store lacks.
+        """
+        try:
+            bak = self._sidecar(_BAK_SUFFIX)
+            tmp = self._sidecar(_TMP_SUFFIX)
+            if not self.path.exists() and bak.exists():
+                for suffix in _FILE_SUFFIXES:
+                    src = self._sidecar(_BAK_SUFFIX, suffix)
+                    if src.exists():
+                        os.replace(src, Path(str(self.path) + suffix))
+            elif not self.path.exists() and tmp.exists() \
+                    and self._peek_layout(tmp) == STORE_LAYOUT_VERSION:
+                os.replace(tmp, self.path)
+            if self.path.exists() and bak.exists() \
+                    and self._peek_layout(self.path) is not None:
+                for suffix in _FILE_SUFFIXES:
+                    self._sidecar(_BAK_SUFFIX, suffix).unlink(
+                        missing_ok=True)
+            # A build file that was not just promoted into place is
+            # an unfinished conversion; it holds nothing the store
+            # (or its backup, already handled above) lacks.
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _convert_v1_to_v2(self) -> bool:
+        """Rebuild the v1 store at self.path in the v2 layout and
+        swap it in. Returns True only when the v2 store is live.
+        Any failure — a corrupt blob, a digest that does not match
+        its bytes, a failed self-check, an interrupted swap — leaves
+        the v1 file intact; the caller then serves it as v1."""
+        tmp = self._sidecar(_TMP_SUFFIX)
+        try:
+            meta = self._read_v1_meta()
+            if meta is None:
+                return False
+            self._build_v2_file(tmp)
+            if not self._check_v2_file(tmp, meta):
+                return False
+            self._fsync_file(tmp)
+            self._swap_in(tmp)
+            return True
+        except Exception:  # noqa: BLE001 - any failure keeps v1 serving
+            return False
+        finally:
+            for suffix in _FILE_SUFFIXES:
+                Path(str(tmp) + suffix).unlink(missing_ok=True)
+
+    def _read_v1_meta(self) -> list[tuple] | None:
+        """Every v1 track row except the blob bytes, in the order
+        the v2 build assigns integer ids. Also checkpoints the v1
+        file, so by swap time it is self-contained (no live -wal).
+        None when a stored digest fails against its blob — that
+        store is corrupt, and conversion must not bless it."""
+        conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        try:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            for _tid, _ver, blob, digest, count in conn.execute(
+                    "SELECT track_id, format_version, blob, blob_digest,"
+                    " landmark_count FROM blobs"
+                    " ORDER BY track_id, format_version"):
+                blob = bytes(blob)
+                if blob_sha256(blob) != str(digest).lower():
+                    return None
+                if len(decode_blob(blob)[0]) != int(count):
+                    return None
+            return conn.execute(
+                "SELECT track_id, format_version, recording_mbid,"
+                " title, artist, album, duration_s, provider_ids,"
+                " blob_digest, landmark_count FROM blobs"
+                " ORDER BY track_id, format_version").fetchall()
+        finally:
+            conn.close()
+
+    def _build_v2_file(self, tmp: Path) -> None:
+        """Stream the v1 blobs into a fresh v2 file at tmp: track
+        rows as they come (blobs compressed), every landmark into a
+        temp triples table, then ONE sorted pass builds the packed
+        postings — memory stays bounded no matter how big the v1
+        store is. Rows stream in (track_id, format_version) order,
+        the same order _read_v1_meta checked, so the integer ids
+        assigned here line up with the self-check's expectation."""
+        for suffix in _FILE_SUFFIXES:
+            Path(str(tmp) + suffix).unlink(missing_ok=True)
+        src = sqlite3.connect(str(self.path), check_same_thread=False)
+        dst = sqlite3.connect(str(tmp), check_same_thread=False)
+        try:
+            self._init_v2(dst)
+            dst.execute(
+                "CREATE TEMP TABLE triples ("
+                " hash INTEGER NOT NULL, int_id INTEGER NOT NULL,"
+                " offset INTEGER NOT NULL)")
+            cursor = src.execute(
+                "SELECT track_id, format_version, recording_mbid,"
+                " title, artist, album, duration_s, provider_ids,"
+                " blob, blob_digest, landmark_count FROM blobs"
+                " ORDER BY track_id, format_version")
+            int_id = 0
+            for row in cursor:
+                int_id += 1
+                blob = bytes(row[8])
+                hashes, offsets = decode_blob(blob)
+                dst.execute(
+                    "INSERT INTO tracks (int_id, track_id,"
+                    " format_version, recording_mbid, title, artist,"
+                    " album, duration_s, provider_ids, blob,"
+                    " blob_digest, landmark_count)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (int_id, row[0], row[1], row[2], row[3], row[4],
+                     row[5], row[6], row[7], zlib.compress(blob, 6),
+                     row[9], row[10]))
+                dst.executemany(
+                    "INSERT INTO triples (hash, int_id, offset)"
+                    " VALUES (?, ?, ?)",
+                    [(h, int_id, o) for h, o in zip(hashes, offsets)])
+            dst.commit()
+            # The sorted pass: SQLite orders the triples (spilling
+            # to disk as needed); each hash's pairs arrive in
+            # (int_id, offset) order, ready to pack.
+            current_hash: int | None = None
+            pairs: list[tuple[int, int]] = []
+            for h, iid, off in dst.execute(
+                    "SELECT hash, int_id, offset FROM triples"
+                    " ORDER BY hash, int_id, offset"):
+                if h != current_hash:
+                    if pairs:
+                        dst.execute(
+                            "INSERT INTO postings (hash, data)"
+                            " VALUES (?, ?)",
+                            (current_hash, _encode_postings(pairs)))
+                    current_hash = h
+                    pairs = []
+                pairs.append((iid, off))
+            if pairs:
+                dst.execute(
+                    "INSERT INTO postings (hash, data) VALUES (?, ?)",
+                    (current_hash, _encode_postings(pairs)))
+            dst.execute("DROP TABLE triples")
+            dst.commit()
+        finally:
+            src.close()
+            dst.close()
+
+    def _check_v2_file(self, tmp: Path, meta: list[tuple]) -> bool:
+        """The conversion self-check, over the built file: the
+        layout marker is v2; the track rows are exactly the v1 rows
+        (identity, digest, landmark count, in id order); every
+        stored blob decompresses to bytes matching its digest; and
+        the packed postings decode to exactly the v1 landmark
+        total. Anything less and the v1 store keeps serving."""
+        conn = sqlite3.connect(str(tmp), check_same_thread=False)
+        try:
+            if self._detect_layout(conn) != STORE_LAYOUT_VERSION:
+                return False
+            rows = conn.execute(
+                "SELECT track_id, format_version, recording_mbid,"
+                " title, artist, album, duration_s, provider_ids,"
+                " blob_digest, landmark_count FROM tracks"
+                " ORDER BY int_id").fetchall()
+            if [tuple(r) for r in rows] != [tuple(r) for r in meta]:
+                return False
+            total = 0
+            for blob, digest in conn.execute(
+                    "SELECT blob, blob_digest FROM tracks"):
+                if blob_sha256(zlib.decompress(bytes(blob))) != \
+                        str(digest).lower():
+                    return False
+            for (data,) in conn.execute("SELECT data FROM postings"):
+                total += len(_decode_postings(bytes(data)))
+            return total == sum(int(r[9]) for r in meta)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fsync_file(path: Path) -> None:
+        try:
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _fsync_dir(self) -> None:
+        try:
+            fd = os.open(str(self.dir), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _swap_in(self, tmp: Path) -> None:
+        """Rename the verified v2 build over the store path. The
+        v1 trio moves to .v1bak first; if the build cannot be
+        landed after that, the backup trio is renamed straight
+        back and the error propagates (the caller then serves v1).
+        Once the build is in, the backup is deleted — a crash in
+        between is cleaned up by _recover_interrupted_swap."""
+        moved: list[str] = []
+        landed = False
+        try:
+            for suffix in _FILE_SUFFIXES:
+                self._sidecar(_BAK_SUFFIX, suffix).unlink(missing_ok=True)
+            for suffix in _FILE_SUFFIXES:
+                src = Path(str(self.path) + suffix)
+                if src.exists():
+                    os.replace(src, self._sidecar(_BAK_SUFFIX, suffix))
+                    moved.append(suffix)
+            os.replace(tmp, self.path)
+            landed = True
+        except Exception:
+            if landed:
+                self.path.unlink(missing_ok=True)
+            for suffix in moved:
+                os.replace(self._sidecar(_BAK_SUFFIX, suffix),
+                           Path(str(self.path) + suffix))
+            raise
+        self._fsync_dir()
+        for suffix in _FILE_SUFFIXES:
+            try:
+                self._sidecar(_BAK_SUFFIX, suffix).unlink(missing_ok=True)
+            except OSError:
+                # The swap already landed; a leftover backup is
+                # cleaned up by the next open's recovery instead.
+                pass
 
     # -- writes ---------------------------------------------------------
 
@@ -342,67 +831,225 @@ class HearStore:
         with self._lock:
             conn = self._connection(create=True)
             assert conn is not None
-            with conn:
-                conn.execute(
-                    "DELETE FROM index_entries WHERE track_id = ?"
-                    " AND format_version = ?",
-                    (track_id, format_version))
-                conn.execute(
-                    "INSERT OR REPLACE INTO blobs (track_id, format_version,"
-                    " recording_mbid, title, artist, album, duration_s,"
-                    " provider_ids, blob, blob_digest, landmark_count)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (track_id, format_version, recording_mbid, title, artist,
-                     album, duration_s,
-                     json.dumps(provider_ids or {}, sort_keys=True),
-                     blob, digest, len(hashes)))
-                conn.executemany(
-                    "INSERT INTO index_entries"
-                    " (hash, track_id, offset, format_version)"
-                    " VALUES (?, ?, ?, ?)",
-                    [(h, track_id, o, format_version)
-                     for h, o in zip(hashes, offsets)])
+            if self._layout == STORE_LAYOUT_VERSION:
+                self._ingest_v2(conn, track_id=track_id,
+                                recording_mbid=recording_mbid,
+                                title=title, artist=artist, album=album,
+                                duration_s=duration_s,
+                                provider_ids=provider_ids,
+                                format_version=format_version,
+                                blob=blob, digest=digest,
+                                hashes=hashes, offsets=offsets)
+            else:
+                self._ingest_v1(conn, track_id=track_id,
+                                recording_mbid=recording_mbid,
+                                title=title, artist=artist, album=album,
+                                duration_s=duration_s,
+                                provider_ids=provider_ids,
+                                format_version=format_version,
+                                blob=blob, digest=digest,
+                                hashes=hashes, offsets=offsets)
         self.activity.record(
             "ingest", title=title, artist=artist,
             bytes=len(blob), landmarks=len(hashes))
         return {"track_id": track_id, "landmarks": len(hashes),
                 "blob_digest": digest}
 
+    def _ingest_v1(self, conn: sqlite3.Connection, *,
+                   track_id: str, recording_mbid: str | None,
+                   title: str, artist: str, album: str | None,
+                   duration_s: float | None,
+                   provider_ids: dict[str, Any] | None,
+                   format_version: int, blob: bytes, digest: str,
+                   hashes: list[int], offsets: list[int]) -> None:
+        with conn:
+            conn.execute(
+                "DELETE FROM index_entries WHERE track_id = ?"
+                " AND format_version = ?",
+                (track_id, format_version))
+            conn.execute(
+                "INSERT OR REPLACE INTO blobs (track_id, format_version,"
+                " recording_mbid, title, artist, album, duration_s,"
+                " provider_ids, blob, blob_digest, landmark_count)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (track_id, format_version, recording_mbid, title, artist,
+                 album, duration_s,
+                 json.dumps(provider_ids or {}, sort_keys=True),
+                 blob, digest, len(hashes)))
+            conn.executemany(
+                "INSERT INTO index_entries"
+                " (hash, track_id, offset, format_version)"
+                " VALUES (?, ?, ?, ?)",
+                [(h, track_id, o, format_version)
+                 for h, o in zip(hashes, offsets)])
+
+    def _ingest_v2(self, conn: sqlite3.Connection, *,
+                   track_id: str, recording_mbid: str | None,
+                   title: str, artist: str, album: str | None,
+                   duration_s: float | None,
+                   provider_ids: dict[str, Any] | None,
+                   format_version: int, blob: bytes, digest: str,
+                   hashes: list[int], offsets: list[int]) -> None:
+        with conn:
+            row = conn.execute(
+                "SELECT int_id, blob FROM tracks WHERE track_id = ?"
+                " AND format_version = ?",
+                (track_id, format_version)).fetchone()
+            if row is not None:
+                int_id = int(row[0])
+                old_hashes, old_offsets = decode_blob(
+                    zlib.decompress(bytes(row[1])))
+                self._apply_postings(
+                    conn, int_id,
+                    _group_landmarks(old_hashes, old_offsets), strip=True)
+            else:
+                int_id = int(conn.execute(
+                    "SELECT COALESCE(MAX(int_id), 0) + 1 FROM tracks"
+                ).fetchone()[0])
+            self._apply_postings(
+                conn, int_id, _group_landmarks(hashes, offsets),
+                strip=False)
+            conn.execute(
+                "INSERT OR REPLACE INTO tracks (int_id, track_id,"
+                " format_version, recording_mbid, title, artist, album,"
+                " duration_s, provider_ids, blob, blob_digest,"
+                " landmark_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int_id, track_id, format_version, recording_mbid, title,
+                 artist, album, duration_s,
+                 json.dumps(provider_ids or {}, sort_keys=True),
+                 zlib.compress(blob, 6), digest, len(hashes)))
+        self._match_ids = None
+
+    def _apply_postings(self, conn: sqlite3.Connection, int_id: int,
+                        grouped: dict[int, list[int]], *,
+                        strip: bool) -> None:
+        """Merge (strip=False) or remove (strip=True) one track's
+        postings. Caller holds the transaction. Removing a track's
+        entries needs its landmark list, which lives in its stored
+        blob — the same blob the digest on the row verifies."""
+        existing = self._fetch_postings(conn, list(grouped.keys()))
+        upserts: list[tuple[int, bytes]] = []
+        deletes: list[tuple[int]] = []
+        for h, offs in grouped.items():
+            pairs = _decode_postings(existing[h]) if h in existing else []
+            if strip:
+                pairs = [p for p in pairs if p[0] != int_id]
+            else:
+                mine = [(int_id, o) for o in offs]
+                if not pairs or pairs[-1][0] < int_id:
+                    pairs = pairs + mine  # new largest id: stays sorted
+                elif pairs[0][0] > int_id:
+                    pairs = mine + pairs
+                else:
+                    pairs = sorted(pairs + mine)
+            if pairs:
+                upserts.append((h, _encode_postings(pairs)))
+            elif h in existing:
+                deletes.append((h,))
+        conn.executemany(
+            "INSERT OR REPLACE INTO postings (hash, data) VALUES (?, ?)",
+            upserts)
+        conn.executemany("DELETE FROM postings WHERE hash = ?", deletes)
+
+    @staticmethod
+    def _fetch_postings(conn: sqlite3.Connection,
+                        hashes: list[int]) -> dict[int, bytes]:
+        found: dict[int, bytes] = {}
+        for i in range(0, len(hashes), 500):
+            chunk = hashes[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            for h, data in conn.execute(
+                    f"SELECT hash, data FROM postings WHERE hash IN ({marks})",
+                    chunk):
+                found[int(h)] = bytes(data)
+        return found
+
     def remove(self, track_id: str, format_version: int) -> bool:
         with self._lock:
             conn = self._connection(create=False)
             if conn is None:
                 return False
-            # The identity is read before the delete so the live
-            # page can say WHAT went away, not just that something did.
-            row = conn.execute(
-                "SELECT title, artist FROM blobs WHERE track_id = ?"
+            if self._layout == STORE_LAYOUT_VERSION:
+                return self._remove_v2(conn, track_id, format_version)
+            return self._remove_v1(conn, track_id, format_version)
+
+    def _remove_v1(self, conn: sqlite3.Connection, track_id: str,
+                   format_version: int) -> bool:
+        # The identity is read before the delete so the live
+        # page can say WHAT went away, not just that something did.
+        row = conn.execute(
+            "SELECT title, artist FROM blobs WHERE track_id = ?"
+            " AND format_version = ?",
+            (track_id, format_version)).fetchone()
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM blobs WHERE track_id = ?"
                 " AND format_version = ?",
-                (track_id, format_version)).fetchone()
-            with conn:
-                cur = conn.execute(
-                    "DELETE FROM blobs WHERE track_id = ?"
-                    " AND format_version = ?",
-                    (track_id, format_version))
-                conn.execute(
-                    "DELETE FROM index_entries WHERE track_id = ?"
-                    " AND format_version = ?",
-                    (track_id, format_version))
-            removed = cur.rowcount > 0
-            if removed:
-                self.activity.record(
-                    "remove", track_id=track_id,
-                    title=row[0] if row else None,
-                    artist=row[1] if row else None)
-            return removed
+                (track_id, format_version))
+            conn.execute(
+                "DELETE FROM index_entries WHERE track_id = ?"
+                " AND format_version = ?",
+                (track_id, format_version))
+        removed = cur.rowcount > 0
+        if removed:
+            self.activity.record(
+                "remove", track_id=track_id,
+                title=row[0] if row else None,
+                artist=row[1] if row else None)
+        return removed
+
+    def _remove_v2(self, conn: sqlite3.Connection, track_id: str,
+                   format_version: int) -> bool:
+        row = conn.execute(
+            "SELECT int_id, blob, title, artist FROM tracks"
+            " WHERE track_id = ? AND format_version = ?",
+            (track_id, format_version)).fetchone()
+        if row is None:
+            return False
+        int_id = int(row[0])
+        hashes, offsets = decode_blob(zlib.decompress(bytes(row[1])))
+        with conn:
+            self._apply_postings(
+                conn, int_id, _group_landmarks(hashes, offsets),
+                strip=True)
+            cur = conn.execute(
+                "DELETE FROM tracks WHERE int_id = ?", (int_id,))
+        removed = cur.rowcount > 0
+        if removed:
+            self._match_ids = None
+            self.activity.record(
+                "remove", track_id=track_id,
+                title=row[2], artist=row[3])
+        return removed
 
     # -- reads ----------------------------------------------------------
 
-    def _postings(self, conn: sqlite3.Connection, h: int) -> list[tuple[str, int]]:
+    def _postings_v1(self, conn: sqlite3.Connection,
+                     h: int) -> list[tuple[str, int]]:
         return [(str(t), int(o)) for t, o in conn.execute(
             "SELECT track_id, offset FROM index_entries WHERE hash = ?"
             " AND format_version = ?",
             (h, FORMAT_VERSION))]
+
+    def _match_int_ids(self, conn: sqlite3.Connection) -> frozenset[int]:
+        """The int_ids match() may vote on: rows at the current fp
+        format version (the v1 postings query filtered on
+        format_version the same way). Cached until the next write."""
+        if self._match_ids is None:
+            self._match_ids = frozenset(
+                int(r[0]) for r in conn.execute(
+                    "SELECT int_id FROM tracks WHERE format_version = ?",
+                    (FORMAT_VERSION,)))
+        return self._match_ids
+
+    def _postings_v2(self, conn: sqlite3.Connection, h: int,
+                     valid: frozenset[int]) -> list[tuple[int, int]]:
+        row = conn.execute(
+            "SELECT data FROM postings WHERE hash = ?", (h,)).fetchone()
+        if row is None:
+            return []
+        return [(iid, off) for iid, off in _decode_postings(bytes(row[0]))
+                if iid in valid]
 
     def match(self, blob: bytes) -> dict[str, Any] | None:
         """Match a query blob against the index. Returns the winning
@@ -418,15 +1065,28 @@ class HearStore:
             conn = self._connection(create=False)
             if conn is None:
                 return None
-            track_id, best, runner = vote(
-                lambda h: self._postings(conn, h), hashes, offsets)
-            if track_id is None:
-                return None
-            row = conn.execute(
-                "SELECT track_id, recording_mbid, title, artist, album,"
-                " duration_s, provider_ids, blob_digest FROM blobs"
-                " WHERE track_id = ? AND format_version = ?",
-                (track_id, FORMAT_VERSION)).fetchone()
+            if self._layout == STORE_LAYOUT_VERSION:
+                valid = self._match_int_ids(conn)
+                win, best, runner = vote(
+                    lambda h: self._postings_v2(conn, h, valid),
+                    hashes, offsets)
+                if win is None:
+                    return None
+                row = conn.execute(
+                    "SELECT track_id, recording_mbid, title, artist,"
+                    " album, duration_s, provider_ids, blob_digest"
+                    " FROM tracks WHERE int_id = ?", (win,)).fetchone()
+            else:
+                win, best, runner = vote(
+                    lambda h: self._postings_v1(conn, h), hashes, offsets)
+                if win is None:
+                    return None
+                row = conn.execute(
+                    "SELECT track_id, recording_mbid, title, artist,"
+                    " album, duration_s, provider_ids, blob_digest"
+                    " FROM blobs WHERE track_id = ?"
+                    " AND format_version = ?",
+                    (win, FORMAT_VERSION)).fetchone()
         if row is None:
             return None
         return {
@@ -445,9 +1105,11 @@ class HearStore:
             conn = self._connection(create=False)
             if conn is None:
                 return {"tracks": 0, "landmarks": 0, "bytes_used": 0}
+            table = "tracks" if self._layout == STORE_LAYOUT_VERSION \
+                else "blobs"
             tracks, landmarks = conn.execute(
-                "SELECT COUNT(*), COALESCE(SUM(landmark_count), 0)"
-                " FROM blobs").fetchone()
+                f"SELECT COUNT(*), COALESCE(SUM(landmark_count), 0)"
+                f" FROM {table}").fetchone()
         bytes_used = 0
         for suffix in ("", "-wal", "-shm"):
             try:
@@ -539,7 +1201,6 @@ class HearStore:
                     except OSError:
                         pass
                 self.dir = new_dir
-
 
 def _identity(recording_mbid: Any, title: Any, artist: Any, album: Any,
               provider_ids_json: Any) -> dict[str, Any]:
