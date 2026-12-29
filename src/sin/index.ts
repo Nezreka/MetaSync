@@ -2855,6 +2855,10 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
       await txDb.update(socialProfiles).set({
         publisherNodeId: publisher.publisherNodeId, handle: input.handle, displayName: input.display_name, bio: input.bio,
         avatarDataUrl: input.avatar_data_url, avatarColor: input.avatar_color, visibility: input.visibility,
+        // A look key absent from the publish (an older SoulSync) keeps the
+        // stored look; a present key — a name, or null to clear — replaces it.
+        ...(input.template_id !== undefined ? { templateId: input.template_id } : {}),
+        ...(input.accent !== undefined ? { accent: input.accent } : {}),
         showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
         statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
         searchText: socialSearchText(input.handle, input.display_name), updatedAt: now,
@@ -2889,7 +2893,7 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
     const row: SocialProfileDbRow = {
       id: randomUUID(), publisherKeyId: publisher.publisherKeyId, publisherNodeId: publisher.publisherNodeId,
       profileKey, handle: input.handle, displayName: input.display_name, bio: input.bio,
-      avatarDataUrl: input.avatar_data_url, avatarColor: input.avatar_color, visibility: input.visibility,
+      avatarDataUrl: input.avatar_data_url, avatarColor: input.avatar_color, templateId: input.template_id ?? null, accent: input.accent ?? null, visibility: input.visibility,
       friendCode, showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
       ownerPublicKey: input.owner_public_key, statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
       searchText: socialSearchText(input.handle, input.display_name), createdAt: now, updatedAt: now,
