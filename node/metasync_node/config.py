@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import __version__
 
@@ -46,10 +47,24 @@ def _int(env: dict[str, str], name: str, default: int) -> int:
         return default
 
 
+# next to run.py, wherever it is started from
+HERE_DATA = Path(__file__).resolve().parents[1] / "data"
+DOCKER_DATA = Path("/data")
+
+
+def default_state_dir() -> str:
+    """Where a node keeps its things when nobody says: its own data folder.
+    One that has always lived in /data stays there, a new folder would make
+    it a new node. The Docker image sets METASYNC_STATE_DIR itself."""
+    if not (HERE_DATA / "node_key").exists() and (DOCKER_DATA / "node_key").exists():
+        return str(DOCKER_DATA)
+    return str(HERE_DATA)
+
+
 def load_config(env: dict[str, str] | None = None) -> Config:
     env = dict(os.environ if env is None else env)
     return Config(
-        state_dir=env.get("METASYNC_STATE_DIR", "/data"),
+        state_dir=env.get("METASYNC_STATE_DIR") or default_state_dir(),
         port=_int(env, "METASYNC_PORT", 8790),
         musicbrainz_base_url=env.get("MUSICBRAINZ_BASE_URL", "https://musicbrainz.org/ws/2").rstrip("/"),
         musicbrainz_user_agent=env.get(

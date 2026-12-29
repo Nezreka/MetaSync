@@ -8,8 +8,8 @@
     python3 run.py preview      print the exact report payload, send nothing
 
 Config comes from env (see .env.example); connections are managed in the
-UI and stored under METASYNC_STATE_DIR (default /data — on bare metal,
-point it somewhere writable, e.g. METASYNC_STATE_DIR=./data).
+UI and stored in the data folder next to this file. METASYNC_STATE_DIR
+puts it somewhere else (the Docker image uses /data).
 """
 from __future__ import annotations
 

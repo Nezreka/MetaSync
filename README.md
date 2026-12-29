@@ -54,8 +54,10 @@ Bare metal:
 ```bash
 cd node
 pip install -r requirements.txt
-METASYNC_STATE_DIR=./data python3 run.py
+python3 run.py
 ```
+
+(Windows: double-click `start.bat`.)
 
 Open http://localhost:8790 and set an admin password on first run.
 
