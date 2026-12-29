@@ -2293,6 +2293,26 @@ class NodeService:
             "answering_enabled": self.hear_answering(),
         }
 
+    def hear_activity(self) -> dict[str, Any]:
+        """GET /api/hear-activity: the live Hear page's poll — the
+        hear_status counters plus the store's recent-activity ring
+        (newest first) and the last minute's ingest pace."""
+        status = self.hear_status()
+        activity = self._hear_store_obj().activity
+        status["events"] = activity.events()
+        status["ingests_last_minute"] = activity.ingests_last_minute()
+        return status
+
+    def _record_hear_activity(self, kind: str, **fields: Any) -> None:
+        """Feed the live Hear page from a seam that holds no store
+        of its own. Best-effort by construction — the ring never
+        raises, and a store that cannot be built here must not
+        fail the work being observed either."""
+        try:
+            self._hear_store_obj().activity.record(kind, **fields)
+        except Exception:  # noqa: BLE001 - observing must never break the work
+            pass
+
     @staticmethod
     def _hear_format_version(payload: dict[str, Any]) -> int:
         """The payload's format_version, strictly (L4): absent means
@@ -2421,6 +2441,10 @@ class NodeService:
                 f" {HEAR_MAX_QUERY_BLOB_BYTES}-byte ceiling")
         hit = self._hear_store_obj().match(blob)
         if hit is not None:
+            self._record_hear_activity(
+                "identify", result="hit", source="local",
+                title=hit["recording"].get("title"),
+                artist=hit["recording"].get("artist"))
             return {
                 "ok": True,
                 "tier": "match",
@@ -2443,9 +2467,15 @@ class NodeService:
             merged = self._hear_querier_obj().ask(
                 landmarks_b64, payload.get("duration_s"))
             if merged.get("tier") in ("match", "likely"):
+                recording = merged.get("recording") or {}
+                self._record_hear_activity(
+                    "identify", result="hit", source="network",
+                    title=recording.get("title"),
+                    artist=recording.get("artist"))
                 return {"ok": True, **{
                     k: v for k, v in merged.items()
                     if k != "asked_network"}}
+        self._record_hear_activity("identify", result="miss")
         return {"ok": True, "tier": "none"}
 
     def meta_store(self) -> MetaStore:
