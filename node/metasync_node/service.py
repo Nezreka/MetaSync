@@ -2281,11 +2281,18 @@ class NodeService:
     def hear_status(self) -> dict[str, Any]:
         """GET /local/hear/status: real counts and bytes from the
         store, the folder they live in, and the answering toggle.
-        An uncreated store reports zeros without creating the file."""
+        An uncreated store reports zeros without creating the file, and
+        so does one that can't be opened, with the reason."""
         store = self._hear_store_obj()
-        counts = store.status()
+        error = None
+        try:
+            counts = store.status()
+        except HearError as err:
+            error = str(err)
+            counts = {"tracks": 0, "landmarks": 0, "bytes_used": 0}
         return {
-            "ok": True,
+            "ok": error is None,
+            **({"error": error} if error else {}),
             "tracks": counts["tracks"],
             "landmarks": counts["landmarks"],
             "bytes_used": counts["bytes_used"],

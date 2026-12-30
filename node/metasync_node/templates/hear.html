@@ -8,7 +8,8 @@
   <p class="page-sub">SoulSync computes a small fingerprint (a list of landmark hashes, never audio)
   for every track in your library and stores it here, so this node can identify songs and answer
   other nodes' identification asks. The data is derived from your files and can be recomputed,
-  but moving it is instant — changing the folder below moves the existing store and keeps serving.</p>
+  but there's no need to when it moves: changing the folder below takes the existing store along
+  and keeps serving. With a big library, a folder on an SSD answers faster.</p>
 </div>
 
 <section class="card">
@@ -16,6 +17,7 @@
     <p class="eyebrow">Storage</p>
     <h2>Where fingerprints live</h2>
   </div>
+  {% if hear.error %}<div class="notice">{{ hear.error }}</div>{% endif %}
   <dl>
     <dt>Data folder</dt><dd><code>{{ hear.data_dir }}</code></dd>
     <dt>Tracks fingerprinted</dt><dd id="hear-tracks">{{ hear.tracks }}</dd>

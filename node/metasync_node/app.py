@@ -410,7 +410,8 @@ def create_app(service: NodeService) -> Flask:
     @app.get("/local/hear/status")
     @local_key_required
     def local_hear_status():
-        return service.hear_status()
+        status = service.hear_status()
+        return status, 200 if status["ok"] else 503
 
     @app.post("/local/hear/config")
     @local_key_required

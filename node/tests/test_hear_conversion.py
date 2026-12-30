@@ -1,4 +1,4 @@
-"""Hear store layout conversion: v1 -> v2 (packed).
+"""Hear store layout conversion: v1 -> v3 (the index in files).
 
 The v1 fixture below is the pre-v2 store, byte for byte: the v1
 schema and the v1 ingest SQL are copied verbatim from the HearStore
@@ -211,12 +211,12 @@ class TestConversion(unittest.TestCase):
         store = HearStore(self.dir)
         self.addCleanup(store.close)
         store.status()  # the first open runs the conversion
-        # The file is v2 now: marker written, v2 tables live, the
+        # The file is v3 now: marker written, its tables live, the
         # v1 tables gone, no conversion sidecars left behind.
-        self.assertEqual(_layout_version(store.path), "2")
+        self.assertEqual(_layout_version(store.path), "3")
         tables = _tables(store.path)
         self.assertIn("tracks", tables)
-        self.assertIn("postings", tables)
+        self.assertIn("segments", tables)
         self.assertNotIn("blobs", tables)
         self.assertNotIn("index_entries", tables)
         self.assertFalse(Path(str(store.path) + ".v1bak").exists())
@@ -274,7 +274,7 @@ class TestConversion(unittest.TestCase):
         # The folder move still works on a converted store.
         new_dir = self.dir / "elsewhere"
         store.move_to(new_dir)
-        self.assertEqual(_layout_version(new_dir / hear.DB_FILENAME), "2")
+        self.assertEqual(_layout_version(new_dir / hear.DB_FILENAME), "3")
         hit = store.match(fresh_query)
         self.assertEqual(hit["track_id"], "new-1")
 
@@ -300,7 +300,7 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(status["tracks"], len(VECTORS["tracks"]) + 2)
         tables = _tables(store.path)
         self.assertIn("blobs", tables)       # still the v1 file
-        self.assertNotIn("postings", tables)
+        self.assertNotIn("segments", tables)
         self.assertFalse(Path(str(store.path) + ".v2tmp").exists())
         self.assertFalse(Path(str(store.path) + ".v1bak").exists())
         hit = store.match(track_blob(VECTORS["tracks"][0], shift=50))
@@ -320,15 +320,15 @@ class TestConversion(unittest.TestCase):
     def test_failed_self_check_keeps_v1_serving(self):
         v1 = self._fill_v1()
         v1.close()
-        original = HearStore._check_v2_file
-        HearStore._check_v2_file = lambda self, tmp, meta: False
+        original = HearStore._check_file
+        HearStore._check_file = lambda self, tmp, meta: False
         try:
             store = HearStore(self.dir)
             self.addCleanup(store.close)
             self.assertEqual(store.status()["tracks"],
                              len(VECTORS["tracks"]) + 2)
         finally:
-            HearStore._check_v2_file = original
+            HearStore._check_file = original
         self.assertIn("blobs", _tables(store.path))
         self.assertFalse(Path(str(store.path) + ".v2tmp").exists())
         hit = store.match(track_blob(VECTORS["tracks"][0], shift=50))
@@ -338,7 +338,7 @@ class TestConversion(unittest.TestCase):
         store2 = HearStore(self.dir)
         self.addCleanup(store2.close)
         store2.status()
-        self.assertEqual(_layout_version(store2.path), "2")
+        self.assertEqual(_layout_version(store2.path), "3")
 
     def test_recovery_restores_the_backup_when_the_swap_died(self):
         # Crash state: the v1 trio was renamed to .v1bak and the
@@ -367,7 +367,7 @@ class TestConversion(unittest.TestCase):
         store = HearStore(self.dir)
         store.status()
         store.close()
-        self.assertEqual(_layout_version(store.path), "2")
+        self.assertEqual(_layout_version(store.path), "3")
         Path(str(store.path) + ".v1bak").write_bytes(v1_bytes)
         store2 = HearStore(self.dir)
         self.addCleanup(store2.close)
@@ -431,7 +431,7 @@ class TestConversion(unittest.TestCase):
         store = HearStore(self.dir)
         store.status()
         store.close()
-        self.assertEqual(_layout_version(store.path), "2")
+        self.assertEqual(_layout_version(store.path), "3")
         Path(str(store.path) + ".v1bak").write_bytes(v1_bytes)
         store2 = HearStore(self.dir)
         self.addCleanup(store2.close)
@@ -503,23 +503,18 @@ class TestConversion(unittest.TestCase):
         self.assertEqual(after, before)
 
 
-def _tamper_one_posting(path: Path) -> None:
-    """Rewrite one single-pair postings row with a moved offset:
-    same hash, same pair count, different content — the sabotage
-    a totals-only self-check cannot see."""
+def _tamper_one_blob(path: Path) -> None:
+    """Move one landmark of one stored blob: the same length, the same
+    count, other content — what a check of the totals doesn't see."""
     conn = sqlite3.connect(str(path))
     try:
-        for h, data in conn.execute(
-                "SELECT hash, data FROM postings ORDER BY hash"):
-            pairs = hear._decode_postings(bytes(data))
-            if len(pairs) == 1:
-                moved = [(pairs[0][0], pairs[0][1] + 1000)]
-                with conn:
-                    conn.execute(
-                        "UPDATE postings SET data = ? WHERE hash = ?",
-                        (hear._encode_postings(moved), h))
-                return
-        raise AssertionError("no single-pair postings row to tamper")
+        int_id, packed = conn.execute(
+            "SELECT int_id, blob FROM tracks ORDER BY int_id").fetchone()
+        raw = bytearray(zlib.decompress(bytes(packed)))
+        raw[-1] ^= 0x01
+        with conn:
+            conn.execute("UPDATE tracks SET blob = ? WHERE int_id = ?",
+                         (zlib.compress(bytes(raw), 6), int_id))
     finally:
         conn.close()
 
@@ -541,7 +536,7 @@ class TestSelfCheckContent(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
 
-    def _build_v2(self) -> HearStore:
+    def _built(self) -> HearStore:
         store = HearStore(self.dir)
         for i, track in enumerate(VECTORS["tracks"][:2]):
             blob = track_blob(track)
@@ -553,14 +548,14 @@ class TestSelfCheckContent(unittest.TestCase):
         store.close()
         return store
 
-    def test_self_check_compares_postings_content_not_totals(self):
-        store = self._build_v2()
+    def test_self_check_compares_content_not_totals(self):
+        store = self._built()
         checker = HearStore(self.dir / "checker-home")
         self.addCleanup(checker.close)
         meta = _own_meta(store.path)
-        self.assertTrue(checker._check_v2_file(store.path, meta))
-        _tamper_one_posting(store.path)
-        self.assertFalse(checker._check_v2_file(store.path, meta))
+        self.assertTrue(checker._check_file(store.path, meta))
+        _tamper_one_blob(store.path)
+        self.assertFalse(checker._check_file(store.path, meta))
 
     def test_recovery_does_not_promote_a_tampered_build(self):
         # Only a tampered build survives (no main, no backup):
@@ -568,12 +563,12 @@ class TestSelfCheckContent(unittest.TestCase):
         # beside the store, unpromoted and undeleted, while the
         # store itself starts empty; once a real store exists the
         # stale build is cleaned up like any other.
-        store = self._build_v2()
+        store = self._built()
         built = store.path.read_bytes()
         store.path.unlink()
         tmp_path = self.dir / (hear.DB_FILENAME + ".v2tmp")
         tmp_path.write_bytes(built)
-        _tamper_one_posting(tmp_path)
+        _tamper_one_blob(tmp_path)
         store2 = HearStore(self.dir)
         self.addCleanup(store2.close)
         self.assertEqual(store2.status()["tracks"], 0)
@@ -592,9 +587,8 @@ class TestSelfCheckContent(unittest.TestCase):
 
 
 class TestCorruptBlobRepair(unittest.TestCase):
-    """A v2 blob damaged after conversion: remove and re-ingest
-    are the repair operations, so they must work even though the
-    strip path normally learns the landmarks from that blob."""
+    """A stored blob damaged later on: remove and re-ingest are the
+    repair operations, so they must work without reading it."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -652,7 +646,7 @@ class TestCorruptBlobRepair(unittest.TestCase):
         self.assertEqual(hit["best"], 32)
 
 
-class TestPackedStoreSpecifics(unittest.TestCase):
+class TestStoreSpecifics(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -665,9 +659,9 @@ class TestPackedStoreSpecifics(unittest.TestCase):
             artist="X", album=None, duration_s=None, provider_ids=None,
             format_version=1, blob=blob, blob_digest=blob_sha256(blob))
 
-    def test_new_store_is_v2_and_reopens_as_v2(self):
+    def test_new_store_is_v3_and_reopens_as_v3(self):
         self._ingest("t1", track_blob(VECTORS["tracks"][0]))
-        self.assertEqual(_layout_version(self.store.path), "2")
+        self.assertEqual(_layout_version(self.store.path), "3")
         self.store.close()
         store2 = HearStore(self.tmp.name)
         self.addCleanup(store2.close)
