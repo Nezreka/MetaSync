@@ -36,6 +36,7 @@ MACHINE_POST_PATHS = frozenset({
     "/local/social/profile/rotate-code", "/local/social/presence",
     "/local/social/friends/request", "/local/social/friends/respond",
     "/local/social/friends/remove",
+    "/local/social/messages", "/local/social/messages/ack",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -545,6 +546,29 @@ def create_app(service: NodeService) -> Flask:
             str(body.get("profile_key") or ""),
             str(body.get("friendship_id") or ""),
         )
+        return payload, status
+
+    @app.post("/local/social/messages")
+    @local_key_required
+    def local_social_messages_send():
+        # Sealed-box send: SoulSync's envelope is forwarded untouched;
+        # the node never inspects ciphertext.
+        payload, status = service.local_social_send_message(_json_body())
+        return payload, status
+
+    @app.get("/local/social/messages")
+    @local_key_required
+    def local_social_messages_fetch():
+        payload, status = service.local_social_fetch_messages(
+            request.args.get("profile_key", ""), request.args.get("cursor", ""))
+        return payload, status
+
+    @app.post("/local/social/messages/ack")
+    @local_key_required
+    def local_social_messages_ack():
+        body = _json_body()
+        payload, status = service.local_social_ack_messages(
+            str(body.get("profile_key") or ""), body.get("ids"))
         return payload, status
 
     @app.get("/local/social/baselines")

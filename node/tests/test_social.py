@@ -65,6 +65,10 @@ class FakePoolClient:
         self.friend_responses: list[tuple] = []
         self.friend_removals: list[tuple] = []
         self.baselines_calls = 0
+        self.messages_sent: list[dict] = []
+        self.message_fetches: list[tuple] = []
+        self.message_acks: list[tuple] = []
+        self.messages_result = {"messages": [], "next_cursor": None}
 
     def _maybe_raise(self, name):
         if name in self.errors:
@@ -140,6 +144,21 @@ class FakePoolClient:
         self._maybe_raise("remove_social_friend")
         self.friend_removals.append((profile_key, friendship_id))
         return {"ok": True}
+
+    def send_social_message(self, payload):
+        self._maybe_raise("send_social_message")
+        self.messages_sent.append(payload)
+        return {"ok": True, "id": payload.get("id"), "created_at": "2026-12-30T00:00:00Z"}
+
+    def fetch_social_messages(self, profile_key, cursor=""):
+        self._maybe_raise("fetch_social_messages")
+        self.message_fetches.append((profile_key, cursor))
+        return dict(self.messages_result)
+
+    def ack_social_messages(self, profile_key, ids):
+        self._maybe_raise("ack_social_messages")
+        self.message_acks.append((profile_key, list(ids)))
+        return {"ok": True, "acked": len(ids)}
 
     def get_social_baselines(self):
         self._maybe_raise("get_social_baselines")
@@ -243,6 +262,11 @@ class TestLocalSocialAuth(SocialCase):
                                 json={"profile_key": "pk-alice",
                                       "friendship_id": "f1"}).status_code, 401)
         self.assertEqual(c.get("/local/social/baselines").status_code, 401)
+        self.assertEqual(c.post("/local/social/messages",
+                                json={"profile_key": "pk-alice"}).status_code, 401)
+        self.assertEqual(c.get("/local/social/messages?profile_key=pk-alice").status_code, 401)
+        self.assertEqual(c.post("/local/social/messages/ack",
+                                json={"profile_key": "pk-alice", "ids": []}).status_code, 401)
         self.assertEqual(
             c.post("/local/social/profile", json=PROFILE_BODY,
                    headers={"Authorization": "Bearer wrong"}).status_code, 401)
@@ -250,6 +274,8 @@ class TestLocalSocialAuth(SocialCase):
         self.assertEqual(fake.published, [])
         self.assertEqual(fake.presence, [])
         self.assertEqual(fake.friend_requests, [])
+        self.assertEqual(fake.messages_sent, [])
+        self.assertEqual(fake.message_acks, [])
 
 
 class TestNoPoolConfigured(unittest.TestCase):
@@ -288,6 +314,11 @@ class TestNoPoolConfigured(unittest.TestCase):
                             json={"profile_key": "pk-alice", "friendship_id": "f1"},
                             headers=auth),
                 client.get("/local/social/baselines", headers=auth),
+                client.post("/local/social/messages",
+                            json={"profile_key": "pk-alice", "id": "m1"}, headers=auth),
+                client.get("/local/social/messages?profile_key=pk-alice", headers=auth),
+                client.post("/local/social/messages/ack",
+                            json={"profile_key": "pk-alice", "ids": ["m1"]}, headers=auth),
             ]
             for res in cases:
                 self.assertEqual(res.status_code, 400)
@@ -903,6 +934,106 @@ class StubSession:
         return StubResponse(404, {"error": "not_found"})
 
 
+MESSAGE_BODY = {
+    "profile_key": "pk-alice",
+    "recipient_profile_id": "prof-2",
+    "id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+    "ciphertext": "c2VhbGVkLWJveA==",
+    "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "timestamp": 1798000000,
+    "nonce_token": "soulsync-msg-0001",
+}
+
+
+class TestLocalSocialMessages(SocialCase):
+    def test_send_forwards_the_envelope_untouched(self):
+        res = self.client.post("/local/social/messages", json=MESSAGE_BODY,
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["result"]["id"], MESSAGE_BODY["id"])
+        fake = self.clients["sin"]
+        # The node forwards the envelope exactly as SoulSync built it:
+        # it does not parse, re-encode or add to the sealed box.
+        self.assertEqual(fake.messages_sent, [MESSAGE_BODY])
+
+    def test_send_requires_a_profile_key(self):
+        res = self.client.post("/local/social/messages",
+                               json={"ciphertext": "AAAA"}, headers=self.auth)
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "profile_key_required")
+        self.assertEqual(self.clients["sin"].messages_sent, [])
+
+    def test_send_surfaces_the_pool_refusal_code(self):
+        # House write semantics (see TestSocialWriteOutcomeCodes): when
+        # every pool refuses, the local route answers 502 and the
+        # pool's machine-readable code rides as the error string.
+        fake = self.clients["sin"]
+        fake.errors["send_social_message"] = PoolError(
+            "pool refused", status=403, code="not_friends")
+        res = self.client.post("/local/social/messages", json=MESSAGE_BODY,
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        body = res.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["error"], "not_friends")
+
+    def test_send_surfaces_queue_full(self):
+        fake = self.clients["sin"]
+        fake.errors["send_social_message"] = PoolError(
+            "pool refused", status=429, code="queue_full")
+        res = self.client.post("/local/social/messages", json=MESSAGE_BODY,
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.get_json()["error"], "queue_full")
+
+    def test_fetch_returns_the_page_and_passes_the_cursor(self):
+        fake = self.clients["sin"]
+        fake.messages_result = {
+            "messages": [{"id": "m1", "sender_profile_id": "prof-2",
+                          "ciphertext": "AAAA", "nonce": "BBBB",
+                          "size_bytes": 3, "created_at": "2026-12-30T00:00:00Z"}],
+            "next_cursor": "100",
+        }
+        res = self.client.get("/local/social/messages?profile_key=pk-alice",
+                              headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(len(body["messages"]), 1)
+        self.assertEqual(body["next_cursor"], "100")
+        self.assertEqual(fake.message_fetches, [("pk-alice", "")])
+        res2 = self.client.get(
+            "/local/social/messages?profile_key=pk-alice&cursor=100",
+            headers=self.auth)
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(fake.message_fetches[-1], ("pk-alice", "100"))
+
+    def test_fetch_requires_a_profile_key(self):
+        res = self.client.get("/local/social/messages", headers=self.auth)
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "profile_key_required")
+
+    def test_ack_forwards_ids_and_reports_the_count(self):
+        res = self.client.post("/local/social/messages/ack",
+                               json={"profile_key": "pk-alice",
+                                     "ids": ["m1", "m2"]},
+                               headers=self.auth)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["result"]["acked"], 2)
+        self.assertEqual(self.clients["sin"].message_acks,
+                         [("pk-alice", ["m1", "m2"])])
+
+    def test_ack_requires_a_profile_key(self):
+        res = self.client.post("/local/social/messages/ack",
+                               json={"ids": ["m1"]}, headers=self.auth)
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.get_json()["error"], "profile_key_required")
+        self.assertEqual(self.clients["sin"].message_acks, [])
+
+
 class TestPoolClientSocial(unittest.TestCase):
     def _client(self, session) -> PoolClient:
         return PoolClient(
@@ -918,8 +1049,57 @@ class TestPoolClientSocial(unittest.TestCase):
                    "search_social_profiles", "get_social_profile",
                    "get_social_profile_by_code", "list_social_friends",
                    "request_social_friend", "respond_social_friend",
-                   "remove_social_friend", "get_social_baselines"):
+                   "remove_social_friend", "get_social_baselines",
+                   "send_social_message", "fetch_social_messages",
+                   "ack_social_messages"):
             self.assertIn(op, NODE_OPERATIONS)
+
+    def test_message_send_posts_the_envelope_verbatim(self):
+        session = StubSession({("POST", "/v1/social/messages"): (201, {"ok": True, "id": "m1"})})
+        client = self._client(session)
+        out = client.send_social_message(MESSAGE_BODY)
+        self.assertEqual(out["id"], "m1")
+        method, url, data, _headers = session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/v1/social/messages"))
+        self.assertEqual(json.loads(data), MESSAGE_BODY)
+
+    def test_message_send_refusal_keeps_the_sin_code(self):
+        session = StubSession({("POST", "/v1/social/messages"): (403, {"error": "not_friends"})})
+        client = self._client(session)
+        with self.assertRaises(PoolError) as ctx:
+            client.send_social_message(MESSAGE_BODY)
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, "not_friends")
+
+    def test_message_fetch_gets_the_profile_page(self):
+        session = StubSession({("GET", "/v1/social/messages"): (
+            200, {"messages": [{"id": "m1"}], "next_cursor": "100"})})
+        client = self._client(session)
+        out = client.fetch_social_messages("pk-alice", "50")
+        self.assertEqual(out["messages"], [{"id": "m1"}])
+        self.assertEqual(out["next_cursor"], "100")
+        method, url, _data, _headers = session.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIn("/v1/social/messages?", url)
+        self.assertIn("profile_key=pk-alice", url)
+        self.assertIn("cursor=50", url)
+
+    def test_message_fetch_404_is_pool_not_available(self):
+        session = StubSession({("GET", "/v1/social/messages"): (404, {"error": "not_found"})})
+        client = self._client(session)
+        with self.assertRaises(PoolNotAvailable):
+            client.fetch_social_messages("pk-gone")
+
+    def test_message_ack_posts_the_ids(self):
+        session = StubSession({("POST", "/v1/social/messages/ack"): (200, {"ok": True, "acked": 2})})
+        client = self._client(session)
+        out = client.ack_social_messages("pk-alice", ["m1", "m2"])
+        self.assertEqual(out["acked"], 2)
+        method, url, data, _headers = session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/v1/social/messages/ack"))
+        self.assertEqual(json.loads(data), {"profile_key": "pk-alice", "ids": ["m1", "m2"]})
 
     def test_publish_puts_the_payload_to_the_profile_path(self):
         session = StubSession({("PUT", "/v1/social/profiles/"): (201, {"id": "prof-1"})})

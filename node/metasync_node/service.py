@@ -1968,6 +1968,46 @@ class NodeService:
         return payload, status
 
     @_social_locked
+    def local_social_send_message(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/messages: queue one sealed box for a
+        friend of one of our profiles. The body is the SIN envelope
+        verbatim (profile_key, recipient_profile_id, id, ciphertext,
+        nonce, timestamp, nonce_token) — SoulSync seals, the node
+        forwards untouched, the pool enforces friends-only. A coded
+        refusal (not_friends, queue_full) surfaces with its code via
+        the write fan-out; a duplicate send is the pool's success."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(body, dict) or not str(body.get("profile_key") or ""):
+            return {"ok": False, "error": "profile_key_required"}, 400
+        return self._social_write(lambda c: c.send_social_message(body))
+
+    @_social_locked
+    def local_social_fetch_messages(self, profile_key: str, cursor: str = "") -> tuple[dict[str, Any], int]:
+        """GET /local/social/messages: one page of undelivered sealed
+        boxes addressed to one of our profiles, oldest first."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        return self._social_read(
+            lambda c: c.fetch_social_messages(profile_key, cursor))
+
+    @_social_locked
+    def local_social_ack_messages(self, profile_key: str, ids: Any) -> tuple[dict[str, Any], int]:
+        """POST /local/social/messages/ack: tell every pool the named
+        boxes are stored locally; the pools stamp them and sweep them
+        after the grace window. Ids not addressed to this profile are
+        ignored pool-side."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        clean = [str(i) for i in ids] if isinstance(ids, list) else []
+        return self._social_write(
+            lambda c: c.ack_social_messages(profile_key, clean))
+
+    @_social_locked
     def local_social_baselines(self) -> tuple[dict[str, Any], int]:
         """GET /local/social/baselines: the pool's global genre /
         obscurity baselines, cached in memory for

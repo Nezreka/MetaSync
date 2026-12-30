@@ -350,6 +350,11 @@ export const socialProfiles = pgTable(
     showTopPlays: boolean("show_top_plays").notNull().default(true),
     showPlaylists: boolean("show_playlists").notNull().default(true),
     ownerPublicKey: text("owner_public_key").notNull(),
+    // migration 0018. The companion X25519 encryption key for Social
+    // IM (the Ed25519 owner key signs; it cannot encrypt). null: the
+    // profile has not enabled messaging. Public data — it exists to
+    // be fetched, the opposite of the owner key.
+    encPublicKey: text("enc_public_key"),
     statsSnapshot: jsonb("stats_snapshot").notNull().default({}),
     playlistEntryKeys: jsonb("playlist_entry_keys").$type<string[]>().notNull().default([]),
     searchText: text("search_text").notNull(),
@@ -407,6 +412,33 @@ export const socialBaselines = pgTable("social_baselines", {
   obscurityBands: jsonb("obscurity_bands").notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
+
+/**
+ * Sealed-box queue for Social IM (migration 0018). SIN carries these
+ * boxes but can never read them: ciphertext and routing fields only,
+ * never plaintext. A row is in flight only — delivery + grace, the
+ * 30-day expiry, or a friendship purge removes it. Both profile
+ * references cascade, so a deleted profile's queued boxes go with it.
+ */
+export const socialMessages = pgTable(
+  "social_messages",
+  {
+    /** Client-generated UUID; also the send idempotency key. */
+    id: uuid("id").primaryKey(),
+    senderProfileId: text("sender_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    recipientProfileId: text("recipient_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    ciphertext: text("ciphertext").notNull(),
+    nonce: text("nonce").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    index("social_messages_recipient_idx").on(t.recipientProfileId, t.createdAt),
+    index("social_messages_expiry_idx").on(t.expiresAt),
+  ],
+);
 
 /** Reclaim replay nonces (migration 0016). Named social_request_nonces
  *  because sin_request_nonces already exists (migration 0004) with the

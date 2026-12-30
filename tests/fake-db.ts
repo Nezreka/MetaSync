@@ -44,6 +44,7 @@ import {
   socialBaselines as socialBaselinesTable,
   socialFriendships as socialFriendshipsTable,
   socialHandleHolds as socialHoldsTable,
+  socialMessages as socialMessagesTable,
   socialPresence as socialPresenceTable,
   socialProfiles as socialProfilesTable,
   socialRequestNonces as socialNoncesTable,
@@ -166,8 +167,13 @@ export interface SocialProfileRow {
   id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
   handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string; templateId: string | null; accent: string | null;
   visibility: string; friendCode: string; showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
-  ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[]; searchText: string;
+  ownerPublicKey: string; encPublicKey: string | null; statsSnapshot: unknown; playlistEntryKeys: string[]; searchText: string;
   createdAt: Date; updatedAt: Date;
+}
+export interface SocialMessageRow {
+  id: string; senderProfileId: string; recipientProfileId: string;
+  ciphertext: string; nonce: string; sizeBytes: number;
+  createdAt: Date; deliveredAt: Date | null; expiresAt: Date;
 }
 export interface SocialHoldRow { handle: string; ownerPublicKey: string; releasedAt: Date; expiresAt: Date; }
 export interface SocialPresenceRow {
@@ -450,6 +456,32 @@ class FakeQuery {
       const params = sqlParams(this.cond);
       return this.fake.socialNonceRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
     }
+    if (this.table === socialMessagesTable) {
+      // Three read shapes, told apart by their params:
+      //  - count (queue cap): selection {total}, string params are
+      //    the sender and recipient ids; counts UNDELIVERED boxes
+      //    queued between them.
+      //  - by id (idempotency): one param that is a stored box id.
+      //  - poll: one param, the recipient id; undelivered boxes for
+      //    that recipient, oldest first (created_at, then id — the
+      //    production ORDER BY; insertion order alone would tie-
+      //    break wrong when a test backdates a box).
+      const params = sqlParams(this.cond);
+      const strs = params.filter((x): x is string => typeof x === "string");
+      if (this.selection && "total" in this.selection) {
+        const n = this.fake.socialMessageRows.filter(
+          (r) => r.deliveredAt === null && strs.includes(r.senderProfileId) && strs.includes(r.recipientProfileId),
+        ).length;
+        return [{ total: n } as unknown as Record<string, unknown>];
+      }
+      if (strs.length === 1 && this.fake.socialMessageRows.some((r) => r.id === strs[0])) {
+        return this.fake.socialMessageRows.filter((r) => r.id === strs[0]).map((r) => ({ ...r }));
+      }
+      return this.fake.socialMessageRows
+        .filter((r) => r.deliveredAt === null && strs.length > 0 && r.recipientProfileId === strs[0])
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || (a.id < b.id ? -1 : 1))
+        .map((r) => ({ ...r }));
+    }
     if (this.table === catalogTable) {
       // fallback (social playlist resolution queries by publisher only may reach here if earlier branch missed)
       return [];
@@ -659,6 +691,15 @@ class InsertQuery {
       fake.socialNonceRows.push({ ...v });
       return [{ ...v }];
     }
+    if (this.table === socialMessagesTable) {
+      // Insert-or-nothing on the client id (the route's idempotency
+      // door): a duplicate id inserts nothing and returns no rows,
+      // exactly like onConflictDoNothing against the real PK.
+      const v = rows[0] as unknown as SocialMessageRow;
+      if (fake.socialMessageRows.some((r) => r.id === v.id)) return [];
+      fake.socialMessageRows.push({ ...v });
+      return [{ ...v }];
+    }
     // indexPublications and anything else: accept and forget.
     return [];
   }
@@ -706,6 +747,7 @@ export class FakeSinDb {
   socialFriendshipRows: SocialFriendshipRow[] = [];
   socialBaselineRows: SocialBaselineRow[] = [];
   socialNonceRows: SocialNonceRow[] = [];
+  socialMessageRows: SocialMessageRow[] = [];
   touchAttempts = 0;
   touchApplied = 0;
   transactions = 0;
@@ -853,10 +895,23 @@ export class FakeSinDb {
             const params = sqlParams(cond);
             const row = fake.socialPresenceRows.find((r) => params.includes(r.profileId));
             if (row) { Object.assign(row, v); socialUpdated = [{ ...row }]; }
+          } else if (table === socialMessagesTable) {
+            // The ack: params are the acked ids plus the caller's
+            // profile id. Only boxes addressed to the caller and not
+            // yet delivered are stamped — the production WHERE
+            // (id IN ids AND recipient = caller AND delivered_at IS
+            // NULL) in param-membership form.
+            const params = sqlParams(cond);
+            for (const row of fake.socialMessageRows) {
+              if (row.deliveredAt === null && params.includes(row.id) && params.includes(row.recipientProfileId)) {
+                Object.assign(row, v);
+                socialUpdated.push({ ...row });
+              }
+            }
           }
           return {
             returning: async () => {
-              if (table === socialProfilesTable || table === socialFriendshipsTable || table === socialPresenceTable) return socialUpdated;
+              if (table === socialProfilesTable || table === socialFriendshipsTable || table === socialPresenceTable || table === socialMessagesTable) return socialUpdated;
               if (table === revocationStateTable) {
                 return revocationApplied && fake.revocationState
                   ? [{ issuer: fake.revocationState.issuer }]
@@ -941,6 +996,7 @@ export class FakeSinDb {
             this.socialProfileRows = this.socialProfileRows.filter((r) => !goneIds.has(r.id));
             this.socialPresenceRows = this.socialPresenceRows.filter((r) => !goneIds.has(r.profileId));
             this.socialFriendshipRows = this.socialFriendshipRows.filter((r) => !goneIds.has(r.lowProfileId) && !goneIds.has(r.highProfileId));
+            this.socialMessageRows = this.socialMessageRows.filter((r) => !goneIds.has(r.senderProfileId) && !goneIds.has(r.recipientProfileId));
             return gone.map((r) => ({ ...r }));
           }
           if (table === socialPresenceTable) {
@@ -965,6 +1021,32 @@ export class FakeSinDb {
             const cutoff = param as Date;
             if (cutoff instanceof Date) this.socialNonceRows = this.socialNonceRows.filter((r) => !(r.seenAt < cutoff));
             return [];
+          }
+          if (table === socialMessagesTable) {
+            // Two delete shapes, told apart by param types:
+            //  - the sweep: two Date params [now, graceCutoff] —
+            //    drop boxes past expires_at, plus delivered boxes
+            //    whose delivered_at is older than the grace cutoff.
+            //  - the friendship purge: string params naming the
+            //    pair (both directions) — drop UNDELIVERED boxes
+            //    between them.
+            const params = sqlParams(cond);
+            const dates = params.filter((x): x is Date => x instanceof Date);
+            if (dates.length >= 2) {
+              const [now, graceCutoff] = dates as [Date, Date];
+              const gone = this.socialMessageRows.filter(
+                (r) => r.expiresAt < now || (r.deliveredAt !== null && r.deliveredAt < graceCutoff),
+              );
+              this.socialMessageRows = this.socialMessageRows.filter((r) => !gone.includes(r));
+              return gone.map((r) => ({ ...r }));
+            }
+            const strs = [...new Set(params.filter((x): x is string => typeof x === "string"))];
+            const gone = this.socialMessageRows.filter(
+              (r) => r.deliveredAt === null && strs.includes(r.senderProfileId) && strs.includes(r.recipientProfileId)
+                && r.senderProfileId !== r.recipientProfileId,
+            );
+            this.socialMessageRows = this.socialMessageRows.filter((r) => !gone.includes(r));
+            return gone.map((r) => ({ ...r }));
           }
           if (table === aggregateCountsTable) {
             const cutoff = param as string;
