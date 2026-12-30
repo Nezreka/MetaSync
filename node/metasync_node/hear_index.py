@@ -48,6 +48,8 @@ MAX_OFFSET = (1 << OFFSET_BITS) - 1
 MAX_SONG = (1 << 27) - 1
 MERGE_ENTRIES = 6_000_000       # entries in memory at once while merging
 VOTES_AT_ONCE = 8_000_000
+SAME_PLACE_HOPS = 4             # a phone hears it a little early or late
+PLACE_RIVAL = 0.6               # of the votes the first place has
 
 _DIR = np.dtype([("hash", "<u4"), ("count", "<u4")])
 _FENCE = np.dtype([("hash", "<u4"), ("at", "<u8")])
@@ -375,12 +377,14 @@ def _cuts(parts: list[Segment]) -> Iterator[int | None]:
     yield None
 
 
-def tally(found: Iterable[tuple[np.ndarray, np.ndarray]], alive: np.ndarray) -> tuple[int | None, int, int]:
+def tally(found: Iterable[tuple[np.ndarray, np.ndarray]],
+          alive: np.ndarray) -> tuple[int | None, int, int, int | None]:
     """The offset vote over (entries, the places the query had that hash).
 
     A vote is for (song, place in the song - place in the query); the real one
-    piles them onto one spot. Returns (song, its best, the best of any other),
-    the numbers hear.vote gives. The acceptance rule is the caller's."""
+    piles them onto one spot. Returns (song, its best, the best of any other,
+    where in the song the query began), the first three being the numbers
+    hear.vote gives. The acceptance rule is the caller's."""
     keys: list[np.ndarray] = []
     counts: list[np.ndarray] = []
     waiting: list[np.ndarray] = []
@@ -407,7 +411,7 @@ def tally(found: Iterable[tuple[np.ndarray, np.ndarray]], alive: np.ndarray) -> 
                 settle()
     settle()
     if not keys or not sum(map(len, keys)):
-        return None, 0, 0
+        return None, 0, 0, None
     if len(keys) == 1:
         key, count = keys[0], counts[0]
     else:
@@ -419,4 +423,17 @@ def tally(found: Iterable[tuple[np.ndarray, np.ndarray]], alive: np.ndarray) -> 
     win = int(np.argmax(best))              # the first of several: the lowest number
     top = int(best[win])
     others = np.delete(best, win)
-    return int(song[edges[win]]), top, int(others.max()) if len(others) else 0
+    until = edges[win + 1] if win + 1 < len(edges) else len(song)
+    began = _place((key[edges[win]:until] & ((1 << 34) - 1)) - (1 << 33), count[edges[win]:until])
+    return int(song[edges[win]]), top, int(others.max()) if len(others) else 0, began
+
+
+def _place(places: np.ndarray, votes: np.ndarray) -> int | None:
+    """Where in its song the query began, in hops. None when a second spot is
+    nearly as good: a loop sounds the same every time it comes round, and a
+    wrong place is worse than none."""
+    first = int(np.argmax(votes))
+    elsewhere = votes[np.abs(places - places[first]) > SAME_PLACE_HOPS]
+    if len(elsewhere) and int(elsewhere.max()) > int(votes[first]) * PLACE_RIVAL:
+        return None
+    return int(places[first])

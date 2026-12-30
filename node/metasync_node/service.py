@@ -2462,6 +2462,8 @@ class NodeService:
                 "margin": hit["best"] - hit["second_best"],
                 "witnesses": 1,
                 "blob_digest": hit["blob_digest"],
+                # where the song was when the listening began
+                "at_s": hit["at_s"],
             }
         if payload.get("network"):
             # L5, the contract's enforcement split, stated plainly:
