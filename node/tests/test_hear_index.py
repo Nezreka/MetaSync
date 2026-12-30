@@ -141,8 +141,18 @@ class TestSameAnswers(Case):
         with mock.patch.object(hear_index, "MERGE_ENTRIES", 37):
             bits = hear_index.merge(self.dir, "bits", parts, alive)
         self.assertEqual(once.entries, bits.entries)
-        for a, b in zip(hear_index.paths(self.dir, "once"), hear_index.paths(self.dir, "bits")):
-            self.assertEqual(a.read_bytes(), b.read_bytes())
+        self.assertEqual(hear_index.path_of(self.dir, "once").read_bytes(),
+                         hear_index.path_of(self.dir, "bits").read_bytes())
+
+    def test_a_long_list_and_many_readers(self):
+        """Some of what's wanted is behind what's read ahead, and several read."""
+        with mock.patch.object(hear, "FLUSH_SONGS", 10), mock.patch.object(hear_index, "AHEAD", 1100), \
+                mock.patch.object(hear_index, "SMALL", 0):
+            for i in range(40):
+                self.add(f"s{i}")
+            self.assertGreater(self.same_answers(), 3)
+            self.store.settle(quiet=True)
+            self.assertGreater(self.same_answers(), 3)
 
     def test_votes_counted_in_portions(self):
         for i in range(12):
@@ -179,7 +189,7 @@ class TestCrashesAndDamage(Case):
             with self.subTest(harm):
                 self.fill()
                 self.store.close()
-                victim = next(p for p in self.files() if p.suffix == ".pst")
+                victim = self.files()[0]
                 if harm == "gone":
                     victim.unlink()
                 else:
@@ -216,8 +226,8 @@ class TestCrashesAndDamage(Case):
     def test_a_crash_between_the_file_and_the_list(self):
         self.fill()
         self.store.close()
-        stray = self.dir / hear.INDEX_FOLDER / "songs-1-99-abcdef.pst"
-        half = self.dir / hear.INDEX_FOLDER / "songs-1-99-abcdef.dir.tmp"
+        stray = self.dir / hear.INDEX_FOLDER / "songs-1-99-abcdef.seg"
+        half = self.dir / hear.INDEX_FOLDER / "songs-1-99-abcdef.seg.tmp"
         stray.write_bytes(b"x")
         half.write_bytes(b"x")
         mine = self.dir / hear.INDEX_FOLDER / "notes.txt"
@@ -238,13 +248,50 @@ class TestCrashesAndDamage(Case):
             self.assertTrue(self.store._segments)
         self.same_answers()
 
-    def test_a_damaged_file_leaves_the_others_answering(self):
-        self.fill()
+    def test_a_damaged_file_leaves_the_others_answering_and_is_made_again(self):
+        with mock.patch.object(hear, "FLUSH_SONGS", 4), mock.patch.object(HearStore, "_wake_keeper"):
+            for i in range(20):
+                self.add(f"s{i}")
         broken = self.store._segments[0]
-        with mock.patch.object(broken, "posts", side_effect=OSError("bad sector")), \
-                self.assertLogs("metasync.hear", "WARNING"):
+        self.assertEqual((broken.first, broken.last), (1, 4))
+        with mock.patch.object(broken, "_bytes", side_effect=hear_index.Damaged(broken.name, "bad sector")), \
+                mock.patch.object(HearStore, "_wake_keeper"), self.assertLogs("metasync.hear", "WARNING"):
             hit = self.store.match(self.songs["s19"])
         self.assertEqual(hit["track_id"], "s19")
+        self.assertEqual(self.store._gaps, [(broken.first, broken.last)])
+        self.store.settle()
+        self.same_answers()
+
+    def test_the_keeper_makes_a_damaged_file_again(self):
+        self.fill()
+        self.store.close()
+        for path in self.files():
+            whole = bytearray(path.read_bytes())
+            # the list of the first block, and the entries behind it
+            whole[4:8] = b"\xff\xff\xff\x7f"
+            path.write_bytes(bytes(whole))
+        self.store.status()
+        with self.assertLogs("metasync.hear", "WARNING"):
+            for _ in range(20):
+                self.store.match(self.songs["s1"])
+                if not self.store._gaps:
+                    break
+                self.store.settle()
+        self.same_answers()
+
+    def test_entries_from_nowhere_are_damage(self):
+        self.fill()
+        segment = self.store._segments[0]
+        path = hear_index.path_of(segment.folder, segment.name)
+        self.store.close()
+        whole = bytearray(path.read_bytes())
+        block = min(hear_index.BLOCK, segment.hashes) * 8
+        whole[block:block + 6] = b"\xff" * 6
+        path.write_bytes(bytes(whole))
+        bad = hear_index.Segment(segment.folder, segment.name, segment.first, segment.last)
+        self.addCleanup(bad.close)
+        with self.assertRaises(hear_index.Damaged):
+            bad.blocks(0, len(bad.fences))
 
     def test_a_number_is_never_used_again(self):
         self.fill(8)
@@ -399,7 +446,7 @@ class TestBesideEachOther(Case):
                 self.add(f"s{i}")
         new = self.dir / "elsewhere"
         self.store.move_to(new)
-        self.assertTrue(list((new / hear.INDEX_FOLDER).glob("songs-*.pst")))
+        self.assertTrue(list((new / hear.INDEX_FOLDER).glob("songs-*.seg")))
         self.assertFalse(list((self.dir / hear.INDEX_FOLDER).glob("songs-*")))
         with mock.patch.object(hear_index, "build", side_effect=AssertionError("made again")):
             self.same_answers()

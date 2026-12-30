@@ -11,14 +11,15 @@ one now and then. Everything is read and written front to back, which is what a
 spinning disk is good at, and each landmark is copied a handful of times in its
 life instead of once for every song that comes after it.
 
-A segment is two files, immutable once they're in place:
+A segment is one file, immutable once it's in place:
 
-    <name>.dir   per distinct hash, sorted: the hash and how many entries it
-                 has. Behind them one fence for every BLOCK of those: the first
-                 hash and where its entries start, and a footer. The fences stay
-                 in memory, so finding a hash is one read.
-    <name>.pst   the entries in the same order, 6 bytes each: the song's number
-                 (27 bits) over the landmark's place in it (21 bits, 27 hours)
+    blocks       BLOCK hashes each, upwards. in front of a block its hashes and
+                 how many entries each has, then those entries, 6 bytes each:
+                 the song's number (27 bits) over the landmark's place in it
+                 (21 bits, 27 hours)
+    fences       the first hash of every block and where it starts. they stay in
+                 memory, so a hash is one jump of the disk's head
+    a footer
 
 A segment holds the songs from one number to another and no two overlap. A song
 that's taken out just stops being counted (its number is never used again), and
@@ -30,13 +31,18 @@ from __future__ import annotations
 
 import os
 import struct
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
 import numpy as np
 
-BLOCK = 128                     # hashes per fence, 1 KB: one read
+BLOCK = 128                     # hashes per fence
+AHEAD = 64 * 1024               # read with a block's list: nearly always all of it
+READERS = 16                    # a disk sorts what it's asked at the same time
+SMALL = 32 << 20                # a file the system has in memory anyway
 OFFSET_BITS = 21
 MAX_OFFSET = (1 << OFFSET_BITS) - 1
 MAX_SONG = (1 << 27) - 1
@@ -44,11 +50,13 @@ MERGE_ENTRIES = 6_000_000       # entries in memory at once while merging
 VOTES_AT_ONCE = 8_000_000
 
 _DIR = np.dtype([("hash", "<u4"), ("count", "<u4")])
-_FENCE = np.dtype([("hash", "<u4"), ("start", "<u8")])
+_FENCE = np.dtype([("hash", "<u4"), ("at", "<u8")])
 _POST = np.dtype([("low", "<u4"), ("high", "<u2")])
 # magic, hashes, fences, entries
 _FOOTER = struct.Struct("<8sQQQ")
 _MAGIC = b"HEARSEG1"
+
+_readers: ThreadPoolExecutor | None = None
 
 
 class Stopped(RuntimeError):
@@ -57,6 +65,10 @@ class Stopped(RuntimeError):
 
 class Damaged(RuntimeError):
     """A segment that can't be read as one."""
+
+    def __init__(self, name: str, why: Any):
+        super().__init__(f"{name}: {why}")
+        self.name = name
 
 
 @dataclass(frozen=True)
@@ -85,8 +97,8 @@ def _from_disk(raw: np.ndarray) -> np.ndarray:
     return raw["low"].astype(np.uint64) | (raw["high"].astype(np.uint64) << np.uint64(32))
 
 
-def paths(folder: Path, name: str) -> tuple[Path, Path]:
-    return folder / f"{name}.dir", folder / f"{name}.pst"
+def path_of(folder: Path, name: str) -> Path:
+    return folder / f"{name}.seg"
 
 
 class Writer:
@@ -96,53 +108,61 @@ class Writer:
     def __init__(self, folder: Path, name: str):
         self.folder, self.name = folder, name
         folder.mkdir(parents=True, exist_ok=True)
-        self._final = paths(folder, name)
-        self._tmp = tuple(p.with_name(p.name + ".tmp") for p in self._final)
-        self._dir = open(self._tmp[0], "wb", buffering=1 << 20)
-        self._pst = open(self._tmp[1], "wb", buffering=1 << 20)
-        self._fences: list[np.ndarray] = []
-        self.hashes = self.entries = 0
+        self._final = path_of(folder, name)
+        self._tmp = self._final.with_name(self._final.name + ".tmp")
+        self._file = open(self._tmp, "wb", buffering=1 << 20)
+        self._fences: list[tuple[int, int]] = []
+        self.hashes = self.entries = self._at = 0
         self._last = -1
+        # less than a block, until there's more
+        self._rows, self._posts = np.empty(0, _DIR), np.empty(0, _POST)
 
     def add(self, hashes: np.ndarray, entries: np.ndarray) -> None:
         """More entries, sorted by hash, all of them past the last ones."""
         if not len(hashes):
             return
-        starts = np.flatnonzero(np.concatenate(([True], hashes[1:] != hashes[:-1])))
         if int(hashes[0]) <= self._last:
             raise ValueError("the hashes have to go upwards")
         self._last = int(hashes[-1])
+        starts = np.flatnonzero(np.concatenate(([True], hashes[1:] != hashes[:-1])))
         rows = np.empty(len(starts), dtype=_DIR)
         rows["hash"] = hashes[starts]
         rows["count"] = np.diff(np.append(starts, len(hashes)))
-        first = -self.hashes % BLOCK
-        fences = np.empty(len(range(first, len(starts), BLOCK)), dtype=_FENCE)
-        fences["hash"] = rows["hash"][first::BLOCK]
-        fences["start"] = starts[first::BLOCK] + self.entries
-        self._fences.append(fences)
-        self._dir.write(rows.tobytes())
-        self._pst.write(_to_disk(entries).tobytes())
         self.hashes += len(rows)
         self.entries += len(hashes)
+        rows = np.concatenate((self._rows, rows))
+        posts = np.concatenate((self._posts, _to_disk(entries)))
+        whole = len(rows) - len(rows) % BLOCK
+        used = self._blocks(rows[:whole], posts)
+        self._rows, self._posts = rows[whole:].copy(), posts[used:].copy()
+
+    def _blocks(self, rows: np.ndarray, posts: np.ndarray) -> int:
+        """How many of the entries went out with these rows."""
+        ends = np.cumsum(rows["count"], dtype=np.int64)
+        done = 0
+        for i in range(0, len(rows), BLOCK):
+            part = rows[i:i + BLOCK]
+            end = int(ends[i + len(part) - 1])
+            self._fences.append((int(part["hash"][0]), self._at))
+            self._at += self._file.write(part.tobytes())
+            self._at += self._file.write(posts[done:end].tobytes())
+            done = end
+        return done
 
     def finish(self, first: int, last: int) -> Made:
-        fences = np.concatenate(self._fences) if self._fences else np.empty(0, _FENCE)
-        self._dir.write(fences.tobytes())
-        self._dir.write(_FOOTER.pack(_MAGIC, self.hashes, len(fences), self.entries))
-        for fh in (self._dir, self._pst):
-            fh.flush()
-            os.fsync(fh.fileno())
-            fh.close()
-        for tmp, final in zip(self._tmp, self._final):
-            os.replace(tmp, final)
-        size = sum(p.stat().st_size for p in self._final)
+        self._blocks(self._rows, self._posts)
+        self._file.write(np.array(self._fences, dtype=_FENCE).tobytes())
+        self._file.write(_FOOTER.pack(_MAGIC, self.hashes, len(self._fences), self.entries))
+        self._file.flush()
+        os.fsync(self._file.fileno())
+        size = self._file.tell()
+        self._file.close()
+        os.replace(self._tmp, self._final)
         return Made(self.name, first, last, self.entries, size)
 
     def drop(self) -> None:
-        for fh in (self._dir, self._pst):
-            fh.close()
-        for tmp in self._tmp:
-            tmp.unlink(missing_ok=True)
+        self._file.close()
+        self._tmp.unlink(missing_ok=True)
 
 
 class Segment:
@@ -150,72 +170,123 @@ class Segment:
 
     def __init__(self, folder: Path, name: str, first: int, last: int):
         self.folder, self.name, self.first, self.last = folder, name, first, last
-        self._dir = self._pst = None
-        files = paths(folder, name)
+        self._path = path_of(folder, name)
+        self._open: list[BinaryIO] = []     # a handle has one place in the file,
+        self._free: list[BinaryIO] = []     # so everybody who reads gets their own
         try:
-            self._dir = open(files[0], "rb", buffering=0)
-            self._pst = open(files[1], "rb", buffering=0)
-            whole = self._dir.seek(0, os.SEEK_END)
-            if whole < _FOOTER.size:
-                raise Damaged(f"{name} is too short")
-            self._dir.seek(whole - _FOOTER.size)
-            magic, self.hashes, fences, self.entries = _FOOTER.unpack(self._dir.read(_FOOTER.size))
-            at = self.hashes * _DIR.itemsize
-            if magic != _MAGIC or whole != at + fences * _FENCE.itemsize + _FOOTER.size \
-                    or fences != -(-self.hashes // BLOCK) \
-                    or self._pst.seek(0, os.SEEK_END) != self.entries * _POST.itemsize:
-                raise Damaged(f"{name} isn't whole")
-            self.fences = self._read(self._dir, at, fences, _FENCE)
-            self.size = whole + self.entries * _POST.itemsize
-        except OSError as exc:
-            self.close()
-            raise Damaged(f"{name}: {exc}") from exc
-        except Damaged:
+            with self._handle() as fh:
+                self.size = fh.seek(0, os.SEEK_END)
+                if self.size < _FOOTER.size:
+                    raise Damaged(name, "too short")
+            footer = self._bytes(self.size - _FOOTER.size, _FOOTER.size)
+            magic, self.hashes, fences, self.entries = _FOOTER.unpack(footer)
+            self._end = self.hashes * _DIR.itemsize + self.entries * _POST.itemsize
+            if magic != _MAGIC or fences != -(-self.hashes // BLOCK) \
+                    or self.size != self._end + fences * _FENCE.itemsize + _FOOTER.size:
+                raise Damaged(name, "it isn't whole")
+            table = np.frombuffer(self._bytes(self._end, fences * _FENCE.itemsize), _FENCE)
+            self.fences = table["hash"].copy()
+            self.starts = np.append(table["at"], np.uint64(self._end)).astype(np.int64)
+        except BaseException:
             self.close()
             raise
 
-    @staticmethod
-    def _read(fh, at: int, count: int, kind: np.dtype) -> np.ndarray:
-        out = np.empty(count, dtype=kind)
-        view = memoryview(out).cast("B") if count else b""
-        fh.seek(at)
-        got = 0
-        while got < len(view):
-            more = fh.readinto(view[got:])
-            if not more:
-                raise Damaged("a segment ends too early")
-            got += more
+    @contextmanager
+    def _handle(self) -> Iterator[BinaryIO]:
+        try:
+            fh = self._free.pop()
+        except IndexError:
+            fh = open(self._path, "rb", buffering=0)
+            self._open.append(fh)
+        yield fh
+        self._free.append(fh)
+
+    def _bytes(self, at: int, count: int) -> bytearray:
+        out = bytearray(count)
+        view, got = memoryview(out), 0
+        try:
+            with self._handle() as fh:
+                fh.seek(at)
+                while got < count:
+                    more = fh.readinto(view[got:])
+                    if not more:
+                        raise Damaged(self.name, "it ends too early")
+                    got += more
+        except OSError as exc:
+            raise Damaged(self.name, exc) from exc
         return out
 
     def close(self) -> None:
-        for fh in (self._dir, self._pst):
-            if fh is not None:
-                fh.close()
+        for fh in self._open:
+            fh.close()
+        self._open, self._free = [], []
 
-    def rows(self, first: int, last: int) -> np.ndarray:
-        return self._read(self._dir, first * _DIR.itemsize, max(0, last - first), _DIR)
+    def _rows_of(self, block: int, data: bytearray, at: int = 0) -> np.ndarray:
+        return np.frombuffer(data, _DIR, min(BLOCK, self.hashes - block * BLOCK), at)
 
-    def posts(self, first: int, last: int) -> np.ndarray:
-        return _from_disk(self._read(self._pst, first * _POST.itemsize, max(0, last - first), _POST))
+    def _entries(self, data: bytearray, count: int, at: int) -> np.ndarray:
+        """Those, if they can be ours: a number from nowhere has no song."""
+        out = _from_disk(np.frombuffer(data, _POST, count, at))
+        if len(out) and not (self.first <= int(out.min()) >> OFFSET_BITS
+                             and int(out.max()) >> OFFSET_BITS <= self.last):
+            raise Damaged(self.name, "songs that aren't in it")
+        return out
+
+    def blocks(self, first: int, last: int) -> tuple[np.ndarray, np.ndarray]:
+        """(hashes, entries) of these blocks, a hash for every entry."""
+        if last <= first:
+            return np.empty(0, np.uint32), np.empty(0, np.uint64)
+        begin = int(self.starts[first])
+        data = self._bytes(begin, int(self.starts[last]) - begin)
+        rows, posts = [], []
+        for block in range(first, last):
+            at, end = int(self.starts[block]) - begin, int(self.starts[block + 1]) - begin
+            mine = self._rows_of(block, data, at)
+            rows.append(mine)
+            posts.append(np.frombuffer(data, _POST, (end - at - mine.nbytes) // _POST.itemsize, at + mine.nbytes))
+        table, raw = np.concatenate(rows), np.concatenate(posts)
+        if int(table["count"].sum(dtype=np.int64)) != len(raw):
+            raise Damaged(self.name, "its lists don't add up")
+        return np.repeat(table["hash"], table["count"]), self._entries(raw.tobytes(), len(raw), 0)
+
+    def _in_block(self, block: int, wanted: np.ndarray, which: range) -> list[tuple[int, np.ndarray]]:
+        """What this block has for wanted[which], in one read or two."""
+        begin, end = int(self.starts[block]), int(self.starts[block + 1])
+        data = self._bytes(begin, min(AHEAD, end - begin))
+        rows = self._rows_of(block, data)
+        ends = rows.nbytes + np.cumsum(rows["count"], dtype=np.int64) * _POST.itemsize
+        if int(ends[-1]) != end - begin:
+            raise Damaged(self.name, "its lists don't add up")
+        out = []
+        for i in which:
+            at = int(np.searchsorted(rows["hash"], wanted[i]))
+            if at == len(rows) or rows["hash"][at] != wanted[i]:
+                continue
+            upto, count = int(ends[at]), int(rows["count"][at])
+            start = upto - count * _POST.itemsize
+            if upto <= len(data):
+                out.append((i, self._entries(data, count, start)))
+            else:
+                out.append((i, self._entries(self._bytes(begin + start, upto - start), count, 0)))
+        return out
 
     def find(self, wanted: np.ndarray) -> Iterator[tuple[int, np.ndarray]]:
         """(where in ``wanted``, its entries) for every hash that's here.
         ``wanted`` is sorted, so the disk goes one way."""
-        if not self.hashes:
+        global _readers
+        if not self.hashes or not len(wanted):
             return
-        block = np.searchsorted(self.fences["hash"], wanted, side="right").astype(np.int64) - 1
-        have, rows, starts = -1, None, None
-        for i, b in enumerate(block.tolist()):
-            if b < 0:
-                continue
-            if b != have:
-                rows = self.rows(b * BLOCK, min(self.hashes, (b + 1) * BLOCK))
-                starts = int(self.fences["start"][b]) + np.concatenate(
-                    ([0], np.cumsum(rows["count"], dtype=np.int64)))
-                have = b
-            at = int(np.searchsorted(rows["hash"], wanted[i]))
-            if at < len(rows) and rows["hash"][at] == wanted[i]:
-                yield i, self.posts(int(starts[at]), int(starts[at + 1]))
+        block = np.searchsorted(self.fences, wanted, side="right").astype(np.int64) - 1
+        edges = np.flatnonzero(np.concatenate(([True], block[1:] != block[:-1]))).tolist()
+        jobs = [(int(block[a]), range(a, b)) for a, b in zip(edges, [*edges[1:], len(wanted)]) if block[a] >= 0]
+        if self.size <= SMALL:
+            for number, which in jobs:
+                yield from self._in_block(number, wanted, which)
+            return
+        if _readers is None:
+            _readers = ThreadPoolExecutor(READERS, thread_name_prefix="hear-read")
+        for found in list(_readers.map(lambda job: self._in_block(job[0], wanted, job[1]), jobs)):
+            yield from found
 
 
 def build(folder: Path, name: str, songs: Iterable[tuple[int, np.ndarray, np.ndarray]],
@@ -244,27 +315,42 @@ def gather(songs: Iterable[tuple[int, np.ndarray, np.ndarray]]) -> tuple[np.ndar
     return all_h[order], all_e[order]
 
 
+class _Reading:
+    """A segment read from front to back."""
+
+    def __init__(self, part: Segment):
+        self.part, self._block = part, 0
+        self._hashes, self._entries = np.empty(0, np.uint32), np.empty(0, np.uint64)
+
+    def until(self, cut: int | None) -> tuple[np.ndarray, np.ndarray]:
+        """Everything not yet read whose hash is below ``cut`` (None: all)."""
+        upto = len(self.part.fences) if cut is None else int(np.searchsorted(self.part.fences, cut, side="left"))
+        upto = max(upto, self._block)
+        hashes, entries = self.part.blocks(self._block, upto)
+        self._block = upto
+        hashes = np.concatenate((self._hashes, hashes))
+        entries = np.concatenate((self._entries, entries))
+        end = len(hashes) if cut is None else int(np.searchsorted(hashes, cut, side="left"))
+        self._hashes, self._entries = hashes[end:].copy(), entries[end:].copy()
+        return hashes[:end], entries[:end]
+
+
 def merge(folder: Path, name: str, parts: list[Segment], alive: np.ndarray,
           stop: Callable[[], bool] = lambda: False) -> Made:
     """One segment out of several neighbours, without the songs that are gone.
     A stretch of hashes at a time, so it takes the same memory for any size."""
     writer = Writer(folder, name)
     try:
-        spots = [0] * len(parts)            # the next row of each part
-        starts = [0] * len(parts)           # and its next entry
-        for upto in _cuts(parts):
+        reading = [_Reading(p) for p in parts]
+        for cut in _cuts(parts):
             if stop():
                 raise Stopped()
             hashes, entries = [], []
-            for i, part in enumerate(parts):
-                end = part.hashes if upto is None else _row_of(part, upto)
-                rows = part.rows(spots[i], end)
-                n = int(rows["count"].sum(dtype=np.int64))
-                found = part.posts(starts[i], starts[i] + n)
-                keep = alive[(found >> np.uint64(OFFSET_BITS)).astype(np.int64)]
-                hashes.append(np.repeat(rows["hash"], rows["count"])[keep])
-                entries.append(found[keep])
-                spots[i], starts[i] = end, starts[i] + n
+            for part in reading:
+                h, e = part.until(cut)
+                keep = alive[(e >> np.uint64(OFFSET_BITS)).astype(np.int64)]
+                hashes.append(h[keep])
+                entries.append(e[keep])
             all_h, all_e = np.concatenate(hashes), np.concatenate(entries)
             # the parts are in song order, so a stable sort by hash is enough
             order = np.argsort(all_h, kind="stable")
@@ -277,9 +363,8 @@ def merge(folder: Path, name: str, parts: list[Segment], alive: np.ndarray,
 
 def _cuts(parts: list[Segment]) -> Iterator[int | None]:
     """The hashes to stop before, about MERGE_ENTRIES apart, and None: the end."""
-    hashes = np.concatenate([p.fences["hash"] for p in parts])
-    weight = np.concatenate([np.diff(np.append(p.fences["start"], p.entries).astype(np.int64))
-                             for p in parts])
+    hashes = np.concatenate([p.fences for p in parts])
+    weight = np.concatenate([np.diff(p.starts) for p in parts]) // _POST.itemsize
     order = np.argsort(hashes, kind="stable")
     hashes, total = hashes[order], np.cumsum(weight[order])
     done, last = 0, -1
@@ -288,15 +373,6 @@ def _cuts(parts: list[Segment]) -> Iterator[int | None]:
             last, done = int(hashes[i]), int(total[i])
             yield last
     yield None
-
-
-def _row_of(part: Segment, value: int) -> int:
-    """The first row whose hash isn't below ``value``."""
-    b = int(np.searchsorted(part.fences["hash"], value, side="right")) - 1
-    if b < 0:
-        return 0
-    rows = part.rows(b * BLOCK, min(part.hashes, (b + 1) * BLOCK))
-    return b * BLOCK + int(np.searchsorted(rows["hash"], value, side="left"))
 
 
 def tally(found: Iterable[tuple[np.ndarray, np.ndarray]], alive: np.ndarray) -> tuple[int | None, int, int]:

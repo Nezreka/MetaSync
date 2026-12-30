@@ -397,6 +397,7 @@ class HearStore:
         # stretches of song numbers no file covers, for the keeper
         self._gaps: list[tuple[int, int]] = []
         self._keeper: threading.Thread | None = None
+        self._tidying = threading.Lock()
         self._stop = threading.Event()
         self._work = threading.Event()
         # Recent-activity ring for the live Hear page. It lives on
@@ -983,9 +984,9 @@ class HearStore:
                 if segment.entries != entries or (
                         self._segments and first <= self._segments[-1].last):
                     segment.close()
-                    raise hear_index.Damaged(f"{name} is another one")
+                    raise hear_index.Damaged(name, "it's another one")
                 self._segments.append(segment)
-            except hear_index.Damaged as exc:
+            except (OSError, hear_index.Damaged) as exc:
                 logger.warning("a file of the Hear index is made again: %s", exc)
                 lost.append((name,))
         if lost:
@@ -1023,8 +1024,8 @@ class HearStore:
     def _sweep(self) -> None:
         """Files of the index nobody lists: a crash, or one that was still
         in use when it was replaced."""
-        known = {p.name for s in self._segments
-                 for p in hear_index.paths(self.index_dir, s.name)}
+        known = {hear_index.path_of(self.index_dir, s.name).name
+                 for s in self._segments}
         try:
             for path in self.index_dir.iterdir():
                 if path.name.startswith("songs-") and path.name not in known:
@@ -1070,18 +1071,31 @@ class HearStore:
                 "INSERT INTO segments (name, first_id, last_id, entries)"
                 " VALUES (?, ?, ?, ?)",
                 [(m.name, m.first, m.last, m.entries) for m in made])
-        gone = {s.name for s in instead_of}
-        for segment in self._segments:
-            if segment.name in gone:
-                segment.close()
-                for path in hear_index.paths(self.index_dir, segment.name):
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError:
-                        pass  # the next open sweeps it
-        self._segments = sorted(
-            [s for s in self._segments if s.name not in gone] + opened,
-            key=lambda s: s.first)
+        for segment in instead_of:
+            self._throw_away(segment)
+        self._segments = sorted(self._segments + opened, key=lambda s: s.first)
+
+    def _throw_away(self, segment: Any) -> None:
+        self._segments = [s for s in self._segments if s is not segment]
+        segment.close()
+        try:
+            hear_index.path_of(self.index_dir, segment.name).unlink(missing_ok=True)
+        except OSError:
+            pass  # the next open sweeps it
+
+    def _make_again(self, exc: Any) -> None:
+        """A file of the index can't be read. Its songs are in the store,
+        so it goes and the keeper makes it again."""
+        for segment in [s for s in self._segments if s.name == exc.name]:
+            logger.warning("a file of the Hear index is made again: %s", exc)
+            try:
+                with self._conn as conn:
+                    conn.execute("DELETE FROM segments WHERE name = ?",
+                                 (segment.name,))
+            except sqlite3.Error:
+                return  # the whole folder is away: it may come back
+            self._throw_away(segment)
+            self._gaps = sorted([*self._gaps, (segment.first, segment.last)])
 
     def _put_away(self, conn: sqlite3.Connection) -> None:
         """The songs in memory become a file. If that fails (a full
@@ -1134,8 +1148,20 @@ class HearStore:
             quiet = False
             while not self._stop.is_set():
                 self._work.clear()
-                if self._keep_once(quiet):
-                    continue
+                try:
+                    if self._keep_once(quiet):
+                        continue
+                except hear_index.Damaged as exc:
+                    self._locked()
+                    try:
+                        before = len(self._gaps)
+                        self._make_again(exc)
+                        if len(self._gaps) > before:
+                            continue
+                    finally:
+                        self._lock.release()
+                except OSError as exc:
+                    logger.warning("the Hear index can't be written: %s", exc)
                 if quiet:
                     return
                 quiet = not self._work.wait(QUIET_S)
@@ -1155,8 +1181,10 @@ class HearStore:
 
     def _keep_once(self, quiet: bool) -> bool:
         """One piece of work. False when there's none."""
-        if self._fill_gap():
-            return True
+        with self._tidying:
+            return self._fill_gap() or self._merge_some(quiet)
+
+    def _merge_some(self, quiet: bool) -> bool:
         self._locked()
         try:
             parts = self._due(quiet)
@@ -1234,9 +1262,10 @@ class HearStore:
         for segment in list(self._segments):
             try:
                 yield from segment.find(wanted)
-            except (OSError, hear_index.Damaged) as exc:
-                # the others still answer, and the next open makes it again
-                logger.warning("a file of the Hear index can't be read: %s", exc)
+            except hear_index.Damaged as exc:
+                # the others still answer
+                self._make_again(exc)
+                self._wake_keeper()
         if self._fresh and self._fresh_sorted is None:
             self._fresh_sorted = hear_index.gather(
                 (n, h, o) for n, (h, o) in self._fresh.items())
