@@ -2873,6 +2873,12 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
         // keeps the stored key, null turns messaging off, a key
         // publishes (or rotates) it.
         ...(input.enc_public_key !== undefined ? { encPublicKey: input.enc_public_key } : {}),
+        // The SIN City avatar fields follow the same absent/null rule:
+        // absent keeps the stored face, recipe and zone; null clears
+        // them back to the defaults (photo, no recipe, the plaza).
+        ...(input.avatar_kind !== undefined ? { avatarKind: input.avatar_kind } : {}),
+        ...(input.avatar_recipe !== undefined ? { avatarRecipe: input.avatar_recipe } : {}),
+        ...(input.avatar_zone !== undefined ? { avatarZone: input.avatar_zone } : {}),
         showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
         statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
         searchText: socialSearchText(input.handle, input.display_name), updatedAt: now,
@@ -2909,7 +2915,9 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
       profileKey, handle: input.handle, displayName: input.display_name, bio: input.bio,
       avatarDataUrl: input.avatar_data_url, avatarColor: input.avatar_color, templateId: input.template_id ?? null, accent: input.accent ?? null, visibility: input.visibility,
       friendCode, showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
-      ownerPublicKey: input.owner_public_key, encPublicKey: input.enc_public_key ?? null, statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
+      ownerPublicKey: input.owner_public_key, encPublicKey: input.enc_public_key ?? null,
+      avatarKind: input.avatar_kind ?? null, avatarRecipe: input.avatar_recipe ?? null, avatarZone: input.avatar_zone ?? null,
+      statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
       searchText: socialSearchText(input.handle, input.display_name), createdAt: now, updatedAt: now,
     } as SocialProfileDbRow;
     await txDb.insert(socialProfiles).values(row);

@@ -2633,6 +2633,115 @@ export const SOCIAL_TEMPLATES = ["midnight", "sunset_vinyl", "clean_light", "neo
 export const SOCIAL_ACCENTS = ["green", "purple", "blue", "cyan", "orange", "pink", "red", "yellow", "white"] as const;
 const lookIn = (list: readonly string[], raw: unknown): string | null => (typeof raw === "string" && list.includes(raw) ? raw : null);
 
+/**
+ * SIN City created avatars (migration 0019): which face a profile wears,
+ * the recipe for a created one, and the town zone its avatar stands in.
+ * SIN stores the recipe (a style name plus one part index per category),
+ * never a rendered image; every viewer's SoulSync stacks the parts
+ * locally. A style reaches profiles only once its manifest entry lands
+ * here: until then SIN refuses recipes written in it, and viewers render
+ * those profiles in the house style (design-sin-city.md §5).
+ */
+export const SOCIAL_AVATAR_KINDS = ["photo", "created"] as const;
+export const SOCIAL_AVATAR_ZONES = ["plaza", "arcade", "night_club", "lounge", "record_store", "theater"] as const;
+export const SOCIAL_AVATAR_CATEGORIES = ["head", "body", "hair", "shirt", "pants", "shoes", "glasses", "earrings", "makeup"] as const;
+export type SocialAvatarCategory = (typeof SOCIAL_AVATAR_CATEGORIES)[number];
+
+/**
+ * Shipped part counts per style, per category. Valid indexes run
+ * 0 .. count-1 in every category; index 0 in glasses, earrings and
+ * makeup is the "none" part. Launch counts are ~15 per category
+ * (design-sin-city.md §2.1) for the house style and the two launch
+ * packs; a future pack is a new entry here, nothing else.
+ */
+const AVATAR_PART_COUNTS = (n: number): Record<SocialAvatarCategory, number> => ({
+  head: n, body: n, hair: n, shirt: n, pants: n, shoes: n, glasses: n, earrings: n, makeup: n,
+});
+export const SOCIAL_AVATAR_PARTS: Record<string, Record<SocialAvatarCategory, number>> = {
+  soulsync: AVATAR_PART_COUNTS(15),
+  anime_cel: AVATAR_PART_COUNTS(15),
+  chibi: AVATAR_PART_COUNTS(15),
+};
+export const SOCIAL_AVATAR_STYLES = Object.keys(SOCIAL_AVATAR_PARTS);
+export const AVATAR_RECIPE_MAX_BYTES = 1024;
+
+export interface SocialAvatarRecipe { style: string; parts: Record<SocialAvatarCategory, number>; }
+
+/**
+ * Parse and fully check a recipe (its stored JSON text, or an object a
+ * client sent inline). Returns the recipe, or null when anything about
+ * it is off: bad JSON, unknown style, a missing or extra category, an
+ * index outside the manifest. Used on write (validateAvatarRecipe adds
+ * the reasons) and on read, where null simply means "no usable recipe"
+ * and the viewer renders the default avatar.
+ */
+export function parseSocialAvatarRecipe(raw: unknown): SocialAvatarRecipe | null {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!isPlainObject(obj)) return null;
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !keys.includes("style") || !keys.includes("parts")) return null;
+  if (typeof obj.style !== "string") return null;
+  const manifest = SOCIAL_AVATAR_PARTS[obj.style];
+  if (!manifest) return null;
+  if (!isPlainObject(obj.parts)) return null;
+  if (Object.keys(obj.parts).length !== SOCIAL_AVATAR_CATEGORIES.length) return null;
+  const parts = {} as Record<SocialAvatarCategory, number>;
+  for (const cat of SOCIAL_AVATAR_CATEGORIES) {
+    const v = (obj.parts as Record<string, unknown>)[cat];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v >= manifest[cat]) return null;
+    parts[cat] = v;
+  }
+  return { style: obj.style, parts };
+}
+
+/**
+ * The write-side recipe check: returns the canonical stored text for a
+ * valid recipe, else null with the first fixable reason pushed. The
+ * stored form is always canonical JSON (fixed key order, no spare
+ * whitespace), so the 1 KB cap is measured on what is actually stored;
+ * an oversized incoming string is refused before it is even parsed.
+ */
+function validateAvatarRecipe(raw: unknown, errors: string[]): string | null {
+  if (typeof raw === "string" && new TextEncoder().encode(raw).byteLength > AVATAR_RECIPE_MAX_BYTES) {
+    errors.push(`avatar_recipe must be at most ${AVATAR_RECIPE_MAX_BYTES} bytes`);
+    return null;
+  }
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { errors.push("avatar_recipe must be valid JSON"); return null; }
+  }
+  if (!isPlainObject(obj)) { errors.push("avatar_recipe must be a JSON object with style and parts"); return null; }
+  const parsed = parseSocialAvatarRecipe(obj);
+  if (!parsed) {
+    const topKeys = Object.keys(obj);
+    if (topKeys.length !== 2 || !topKeys.includes("style") || !topKeys.includes("parts")) {
+      errors.push("avatar_recipe must have exactly the fields: style, parts");
+    } else if (typeof obj.style !== "string" || !SOCIAL_AVATAR_PARTS[obj.style]) {
+      errors.push(`avatar_recipe.style must be one of: ${SOCIAL_AVATAR_STYLES.join(", ")}`);
+    } else if (!isPlainObject(obj.parts) || Object.keys(obj.parts).length !== SOCIAL_AVATAR_CATEGORIES.length
+      || !SOCIAL_AVATAR_CATEGORIES.every((c) => c in (obj.parts as Record<string, unknown>))) {
+      errors.push(`avatar_recipe.parts must name exactly the categories: ${SOCIAL_AVATAR_CATEGORIES.join(", ")}`);
+    } else {
+      const manifest = SOCIAL_AVATAR_PARTS[obj.style]!;
+      const bad = SOCIAL_AVATAR_CATEGORIES.find((c) => {
+        const v = (obj.parts as Record<string, unknown>)[c];
+        return typeof v !== "number" || !Number.isInteger(v) || (v as number) < 0 || (v as number) >= manifest[c];
+      })!;
+      errors.push(`avatar_recipe.parts.${bad} must be an integer between 0 and ${manifest[bad] - 1}`);
+    }
+    return null;
+  }
+  const stored = JSON.stringify(parsed);
+  if (new TextEncoder().encode(stored).byteLength > AVATAR_RECIPE_MAX_BYTES) {
+    errors.push(`avatar_recipe must be at most ${AVATAR_RECIPE_MAX_BYTES} bytes`);
+    return null;
+  }
+  return stored;
+}
+
 export interface SocialOwnerProof { timestamp: number; signature: string; }
 
 export interface SocialProfilePublishInput {
@@ -2656,6 +2765,16 @@ export interface SocialProfilePublishInput {
   // key, create stores null), null = explicitly cleared (messaging
   // off), a string = the published key.
   enc_public_key: string | null | undefined;
+  // SIN City avatar fields (migration 0019). Same tri-state as the
+  // look fields: undefined = absent (an update keeps the stored
+  // values, a create takes the defaults), null = explicitly cleared
+  // (photo face, no recipe, the plaza). The two face fields are
+  // independent: setting avatar_kind back to photo keeps the stored
+  // recipe, so switching back restores the created avatar exactly.
+  // avatar_recipe here is the canonical JSON text once validated.
+  avatar_kind: string | null | undefined;
+  avatar_recipe: string | null | undefined;
+  avatar_zone: string | null | undefined;
   owner_proof?: SocialOwnerProof;
   stats_snapshot: Record<string, unknown>;
   playlist_entry_keys: string[];
@@ -2737,7 +2856,7 @@ export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<st
   return raw as Record<string, unknown>;
 }
 
-const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","enc_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
+const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","enc_public_key","avatar_kind","avatar_recipe","avatar_zone","owner_proof","stats_snapshot","playlist_entry_keys"];
 
 export function validateSocialProfilePublish(input: unknown): SocialValidationResult {
   const errors: string[] = [];
@@ -2773,6 +2892,13 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
   // publish fallback matches on it to retry without its look. Do not reword.
   for (const [field, list] of [["template_id", SOCIAL_TEMPLATES], ["accent", SOCIAL_ACCENTS]] as const) {
     if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
+  }
+  for (const [field, list] of [["avatar_kind", SOCIAL_AVATAR_KINDS], ["avatar_zone", SOCIAL_AVATAR_ZONES]] as const) {
+    if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
+  }
+  let avatarRecipe: string | null | undefined;
+  if (input.avatar_recipe !== undefined) {
+    avatarRecipe = input.avatar_recipe === null ? null : validateAvatarRecipe(input.avatar_recipe, errors);
   }
   let visibility: SocialVisibility = "code_only";
   if (input.visibility !== undefined) {
@@ -2824,6 +2950,9 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     show_playlists: (input.show_playlists as boolean | undefined) ?? true,
     owner_public_key: input.owner_public_key as string,
     enc_public_key: input.enc_public_key === undefined ? undefined : (input.enc_public_key as string | null),
+    avatar_kind: input.avatar_kind === undefined ? undefined : lookIn(SOCIAL_AVATAR_KINDS, input.avatar_kind),
+    avatar_recipe: avatarRecipe,
+    avatar_zone: input.avatar_zone === undefined ? undefined : lookIn(SOCIAL_AVATAR_ZONES, input.avatar_zone),
     ...(ownerProof ? { owner_proof: ownerProof } : {}),
     stats_snapshot: stats,
     playlist_entry_keys: playlistKeys,
@@ -2973,7 +3102,7 @@ export interface SocialProfileRowLike {
   templateId: string | null; accent: string | null;
   visibility: string; friendCode: string;
   showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
-  ownerPublicKey: string; encPublicKey: string | null; statsSnapshot: unknown; playlistEntryKeys: string[];
+  ownerPublicKey: string; encPublicKey: string | null; avatarKind: string | null; avatarRecipe: string | null; avatarZone: string | null; statsSnapshot: unknown; playlistEntryKeys: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface SocialPresenceRowLike {
@@ -2997,6 +3126,14 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
     // public data by design (it exists to be fetched so friends can
     // seal messages to it); null means messaging is not enabled
     enc_public_key: row.encPublicKey ?? null,
+    // migration 0019, checked again on the way out like the look: an
+    // unknown kind is the photo face, a stored recipe that no longer
+    // validates (foreign client, changed manifest) is no recipe and
+    // the viewer renders the default avatar, an unknown zone is the
+    // plaza. A bad stored value can never break a profile view.
+    avatar_kind: lookIn(SOCIAL_AVATAR_KINDS, row.avatarKind) ?? "photo",
+    avatar_recipe: parseSocialAvatarRecipe(row.avatarRecipe),
+    avatar_zone: lookIn(SOCIAL_AVATAR_ZONES, row.avatarZone) ?? "plaza",
     visibility: row.visibility, node_fingerprint: nodeFingerprint,
   };
   if (viewer.isOwner) {
