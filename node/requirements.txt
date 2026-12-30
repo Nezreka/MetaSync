@@ -2,3 +2,4 @@ flask>=3.0
 requests>=2.32
 cryptography>=42.0
 websockets>=15,<18
+numpy>=1.26
