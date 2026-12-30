@@ -56,6 +56,7 @@ except ImportError:  # the rest of the node works without it
 logger = logging.getLogger("metasync.hear")
 
 FORMAT_VERSION = 1
+HOP_S = 512 / 11025       # what one step of an offset is, in seconds
 DB_FILENAME = "hear.sqlite3"
 
 BLOB_MAGIC = b"FPV1"
@@ -1361,7 +1362,7 @@ class HearStore:
                 wanted, starts = np.unique(asked[order], return_index=True)
                 places = np.split(
                     np.array(offsets, np.int64)[order], starts[1:])
-                win, best, runner = hear_index.tally(
+                win, best, runner, began = hear_index.tally(
                     ((entries, places[i]) for i, entries in self._found(wanted)),
                     self._alive)
                 if win is None or not clears_acceptance(best, runner):
@@ -1371,6 +1372,7 @@ class HearStore:
                     " album, duration_s, provider_ids, blob_digest"
                     " FROM tracks WHERE int_id = ?", (win,)).fetchone()
             else:
+                began = None
                 win, best, runner = vote(
                     lambda h: self._postings_v1(conn, h), hashes, offsets)
                 if win is None:
@@ -1390,6 +1392,8 @@ class HearStore:
             "blob_digest": row[7],
             "best": best,
             "second_best": runner,
+            # seconds into the song when the query began, None when it isn't clear
+            "at_s": None if began is None else round(began * HOP_S, 2),
         }
 
     def status(self) -> dict[str, Any]:

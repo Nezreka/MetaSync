@@ -477,6 +477,44 @@ class TestManySongs(unittest.TestCase):
             store.close()
 
 
+class TestPlace(Case):
+    """where in the song somebody is listening"""
+
+    def at(self, query: bytes) -> float | None:
+        hit = self.store.match(query)
+        self.assertIsNotNone(hit)
+        return hit["at_s"]
+
+    def test_the_place_the_listening_began(self):
+        for i in range(12):
+            self.add(f"s{i}")
+        rng = random.Random(3)
+        for start in (0, 40, 700, 2300):
+            self.assertAlmostEqual(self.at(heard(self.songs["s4"], rng, start, noise=10)),
+                                   start * hear.HOP_S, delta=0.01)
+        # in files instead of memory
+        self.store.settle(quiet=True)
+        self.assertAlmostEqual(self.at(heard(self.songs["s9"], rng, 1200)), 1200 * hear.HOP_S, delta=0.01)
+
+    def test_listening_before_it_starts(self):
+        self.add("s0")
+        self.assertAlmostEqual(self.at(heard(self.songs["s0"], random.Random(1), -60)),
+                               -60 * hear.HOP_S, delta=0.01)
+
+    def test_a_loop_has_no_place(self):
+        # the same four bars three times: nobody can tell which one it is
+        bars = [(self.rng.randrange(1000, 9000), self.rng.randrange(0, 1000)) for _ in range(40)]
+        song = sorted((o + 1000 * k, h) for h, o in bars for k in range(3))
+        self.add("loop", encode_blob([h for _, h in song], [o for o, _ in song]))
+        self.assertIsNone(self.at(encode_blob([h for h, _ in bars], [o for _, o in bars])))
+
+    def test_a_little_early_or_late_is_the_same_place(self):
+        votes = np.array([9, 40, 30, 12])
+        self.assertEqual(hear_index._place(np.array([5, 100, 102, 400]), votes), 100)
+        self.assertIsNone(hear_index._place(np.array([5, 100, 110, 400]), votes))
+        self.assertEqual(hear_index._place(np.array([7]), np.array([8])), 7)
+
+
 class TestSegments(unittest.TestCase):
     def test_numbers_are_packed_and_unpacked(self):
         songs = np.array([1, 5, hear_index.MAX_SONG], np.uint64)

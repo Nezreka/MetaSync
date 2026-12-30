@@ -59,6 +59,11 @@ CREATE INDEX IF NOT EXISTS idx_hear_track ON index_entries (track_id);
 """
 
 
+def as_v1(answer):
+    """The answer without where in the song it was: v1 never said."""
+    return answer and {k: v for k, v in answer.items() if k != "at_s"}
+
+
 def track_blob(track: dict, shift: int = 0) -> bytes:
     return encode_blob(
         list(track["first_hashes"]),
@@ -231,7 +236,7 @@ class TestConversion(unittest.TestCase):
         conn.close()
         self.assertEqual(digests_after, digests_before)
         # Every answer identical, hit for hit and miss for miss.
-        answers_after = [store.match(q) for q in queries]
+        answers_after = [as_v1(store.match(q)) for q in queries]
         self.assertEqual(answers_after, answers_before)
         self.assertTrue(any(a is not None for a in answers_after))
         self.assertTrue(any(a is None for a in answers_after))
@@ -304,7 +309,7 @@ class TestConversion(unittest.TestCase):
         self.assertFalse(Path(str(store.path) + ".v2tmp").exists())
         self.assertFalse(Path(str(store.path) + ".v1bak").exists())
         hit = store.match(track_blob(VECTORS["tracks"][0], shift=50))
-        self.assertEqual(hit, answers_before)
+        self.assertEqual(as_v1(hit), answers_before)
         # Writes still land through the legacy path.
         fresh = encode_blob(list(range(6000, 6032)), list(range(32)))
         fresh_query = encode_blob(list(range(6000, 6032)),
@@ -481,7 +486,7 @@ class TestConversion(unittest.TestCase):
         self.addCleanup(store.close)
         self.assertEqual(store.status()["tracks"], tracks_before)
         after = store.match(track_blob(VECTORS["tracks"][0], shift=50))
-        self.assertEqual(after, before)
+        self.assertEqual(as_v1(after), before)
         self.assertTrue(store.remove("future", 2))
         self.assertEqual(store.status()["tracks"], tracks_before - 1)
 
@@ -500,7 +505,7 @@ class TestConversion(unittest.TestCase):
         store = HearStore(self.dir)
         self.addCleanup(store.close)
         after = store.match(dup)
-        self.assertEqual(after, before)
+        self.assertEqual(as_v1(after), before)
 
 
 def _tamper_one_blob(path: Path) -> None:

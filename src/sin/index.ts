@@ -2387,10 +2387,11 @@ export async function publishCatalogEntry(
     shareUrl: input.share_url,
     updatedAt: now,
   };
+  const id = randomUUID();
   const returned = await db
     .insert(catalogPlaylists)
     .values({
-      id: randomUUID(),
+      id,
       publisherKeyId: publisher.publisherKeyId,
       entryKey: input.entry_key,
       publishedAt: now,
@@ -2404,7 +2405,8 @@ export async function publishCatalogEntry(
   const row = returned[0] as CatalogRow;
   return {
     entry: catalogPublicEntry(row),
-    created: row.publishedAt.getTime() === row.updatedAt.getTime(),
+    // an update keeps the row's own id. two times can be the same millisecond
+    created: row.id === id,
   };
 }
 
