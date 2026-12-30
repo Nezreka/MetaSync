@@ -105,16 +105,23 @@ import {
   validateSocialProfilePublish,
   validateSocialPresence,
   validateSocialBaselines,
+  validateSocialMessageSend,
+  validateSocialMessageAck,
   projectSocialProfile,
   socialSearchText,
   ed25519PublicKeyObject,
   MAX_SOCIAL_PROFILE_BODY_BYTES,
   MAX_SOCIAL_PRESENCE_BODY_BYTES,
+  MAX_SOCIAL_MESSAGE_BODY_BYTES,
   SOCIAL_PROFILE_LIMIT,
   SOCIAL_STALE_DAYS,
   HANDLE_HOLD_DAYS,
   MAX_FRIENDS,
   MAX_PENDING_OUTGOING,
+  SOCIAL_MESSAGE_QUEUE_CAP,
+  SOCIAL_MESSAGE_RETENTION_DAYS,
+  SOCIAL_MESSAGE_DELIVERED_GRACE_HOURS,
+  SOCIAL_MESSAGE_PAGE_SIZE,
   type SocialProfileRowLike,
   type SocialPresenceRowLike,
   type SocialViewerContext,
@@ -148,6 +155,7 @@ import {
   socialBaselines,
   socialFriendships,
   socialHandleHolds,
+  socialMessages,
   socialPresence,
   socialProfiles,
   socialRequestNonces,
@@ -2861,6 +2869,10 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
         // stored look; a present key — a name, or null to clear — replaces it.
         ...(input.template_id !== undefined ? { templateId: input.template_id } : {}),
         ...(input.accent !== undefined ? { accent: input.accent } : {}),
+        // The encryption key follows the same absent/null rule: absent
+        // keeps the stored key, null turns messaging off, a key
+        // publishes (or rotates) it.
+        ...(input.enc_public_key !== undefined ? { encPublicKey: input.enc_public_key } : {}),
         showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
         statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
         searchText: socialSearchText(input.handle, input.display_name), updatedAt: now,
@@ -2897,7 +2909,7 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
       profileKey, handle: input.handle, displayName: input.display_name, bio: input.bio,
       avatarDataUrl: input.avatar_data_url, avatarColor: input.avatar_color, templateId: input.template_id ?? null, accent: input.accent ?? null, visibility: input.visibility,
       friendCode, showNowPlaying: input.show_now_playing, showTopPlays: input.show_top_plays, showPlaylists: input.show_playlists,
-      ownerPublicKey: input.owner_public_key, statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
+      ownerPublicKey: input.owner_public_key, encPublicKey: input.enc_public_key ?? null, statsSnapshot: input.stats_snapshot, playlistEntryKeys: input.playlist_entry_keys,
       searchText: socialSearchText(input.handle, input.display_name), createdAt: now, updatedAt: now,
     } as SocialProfileDbRow;
     await txDb.insert(socialProfiles).values(row);
@@ -3270,6 +3282,9 @@ app.post("/v1/social/friends/respond", async (c) => {
       return c.json({ error: "blocked" }, 403);
     }
     await found.db.update(socialFriendships).set({ status: "blocked", blockedById: mine.id, updatedAt: new Date() }).where(eq(socialFriendships.id, f.id)).returning();
+    // Blocking cuts messaging at the same moment: queued boxes
+    // between the pair are purged, both directions (spec §7).
+    await purgeQueuedMessagesBetween(found.db, f.lowProfileId, f.highProfileId);
     return c.json({ ok: true, status: "blocked" });
   }
   if (action !== "accept" && action !== "decline") return c.json({ error: "invalid_action" }, 400);
@@ -3277,6 +3292,7 @@ app.post("/v1/social/friends/respond", async (c) => {
   if (f.requesterId === mine.id) return c.json({ error: "not_recipient" }, 403);
   if (action === "decline") {
     await found.db.delete(socialFriendships).where(eq(socialFriendships.id, f.id));
+    await purgeQueuedMessagesBetween(found.db, f.lowProfileId, f.highProfileId);
     return c.json({ ok: true, status: "declined" });
   }
   const myFriends = await countAccepted(found.db, mine.id);
@@ -3303,7 +3319,181 @@ app.delete("/v1/social/friends/:friendshipId", async (c) => {
   if (!f || (f.lowProfileId !== mine.id && f.highProfileId !== mine.id)) return c.json({ error: "not_found" }, 404);
   if (f.status === "blocked" && f.blockedById !== mine.id) return c.json({ error: "blocked" }, 403);
   await found.db.delete(socialFriendships).where(eq(socialFriendships.id, f.id));
+  // Unfriending ends messaging with the friendship: any boxes still
+  // queued between the pair are purged (spec §7).
+  await purgeQueuedMessagesBetween(found.db, f.lowProfileId, f.highProfileId);
   return c.json({ ok: true });
+});
+
+/* ------------------------------------------------------------------ */
+/* Social IM (migration 0018): sealed boxes between accepted friends.  */
+/* SIN is a mail drop: it validates envelopes, checks friendship, and  */
+/* holds boxes in flight. It never sees plaintext and keeps nothing   */
+/* delivered.                                                          */
+/* ------------------------------------------------------------------ */
+
+type SocialMessageDbRow = typeof socialMessages.$inferSelect;
+
+async function findMessageById(db: SinDb, id: string): Promise<SocialMessageDbRow | null> {
+  const rows = await db.select().from(socialMessages).where(eq(socialMessages.id, id)).limit(1);
+  return (rows[0] as SocialMessageDbRow) ?? null;
+}
+
+/** Delete every UNDELIVERED box queued between a pair, both
+ *  directions. Runs when a friendship ends (block, decline,
+ *  unfriend): the send door closes at the same moment, and what was
+ *  never picked up goes away with it. Delivered boxes are the
+ *  recipient's own history by then and are not SIN's to purge. */
+async function purgeQueuedMessagesBetween(db: SinDb, aId: string, bId: string): Promise<void> {
+  await db.delete(socialMessages).where(and(
+    isNull(socialMessages.deliveredAt),
+    or(
+      and(eq(socialMessages.senderProfileId, aId), eq(socialMessages.recipientProfileId, bId)),
+      and(eq(socialMessages.senderProfileId, bId), eq(socialMessages.recipientProfileId, aId)),
+    ),
+  ));
+}
+
+/** One retention sweep: boxes past their 30-day expiry, plus
+ *  delivered boxes past the post-delivery grace window. Exported for
+ *  tests / a future Function Trigger; the poll route also runs it
+ *  inline, in the same opportunistic style as the reclaim nonce
+ *  prune, so no new service exists for it. */
+export async function sweepSocialMessages(db: SinDb, now: Date = new Date()): Promise<number> {
+  const graceCutoff = new Date(now.getTime() - SOCIAL_MESSAGE_DELIVERED_GRACE_HOURS * 3_600_000);
+  const gone = await db.delete(socialMessages).where(or(
+    lt(socialMessages.expiresAt, now),
+    and(isNotNull(socialMessages.deliveredAt), lt(socialMessages.deliveredAt, graceCutoff)),
+  )).returning();
+  return gone.length;
+}
+
+app.post("/v1/social/messages", async (c) => {
+  const gate = await socialAuth(c, "social:write");
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = socialPublisher(auth);
+  if (!publisher) return c.json({ error: "shared_key_cannot_publish" }, 403);
+  if (!rateLimiter.allowSocialMessageSend(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  const bodyText = gate.tokenBodyText ?? (await c.req.text());
+  if (new TextEncoder().encode(bodyText).byteLength > MAX_SOCIAL_MESSAGE_BODY_BYTES) return c.json({ error: "payload_too_large", maxBytes: MAX_SOCIAL_MESSAGE_BODY_BYTES }, 413);
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return c.json({ error: "invalid_json" }, 400); }
+  const validation = validateSocialMessageSend(parsed);
+  if (!validation.ok) return c.json({ error: "invalid_social_message", details: validation.errors }, 400);
+  const input = validation.value;
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const db = found.db;
+  const now = new Date();
+  const mine = await findProfileByPublisherKey(db, publisher.publisherKeyId, input.profile_key);
+  if (!mine) return c.json({ error: "not_found" }, 404);
+  if (!isTimestampWithinWindow(input.timestamp, now, 300)) return c.json({ error: "timestamp_out_of_window" }, 400);
+  // Replay: prune + consume the nonce before any state change, the
+  // reclaim pattern. A captured send cannot be re-submitted inside
+  // the window; a legitimate retry carries a fresh nonce and is
+  // answered by the idempotency check below instead.
+  await db.delete(socialRequestNonces).where(lt(socialRequestNonces.seenAt, new Date(now.getTime() - 10 * 60 * 1000)));
+  const consumed = await db.insert(socialRequestNonces).values({ nonce: input.nonce_token, publisherKeyId: publisher.publisherKeyId, seenAt: now }).onConflictDoNothing().returning();
+  if (consumed.length === 0) return c.json({ error: "replay_detected" }, 409);
+  // Idempotency: the client-generated id names the box. A retry that
+  // names an existing box from the same sender to the same recipient
+  // with the same sealed content gets the original result; the same
+  // id naming anything else is a conflict, never the other box.
+  const existing = await findMessageById(db, input.id);
+  if (existing) {
+    if (existing.senderProfileId === mine.id && existing.recipientProfileId === input.recipient_profile_id
+      && existing.ciphertext === input.ciphertext && existing.nonce === input.nonce) {
+      return c.json({ ok: true, id: existing.id, created_at: existing.createdAt.toISOString(), duplicate: true }, 200);
+    }
+    return c.json({ error: "message_id_conflict" }, 409);
+  }
+  // Friends only, enforced here and not just in any UI: no accepted
+  // row — or a block in either direction, which is a non-accepted row
+  // — refuses with the one identical error, so a blocked sender
+  // learns nothing a stranger would not.
+  const recipient = await findProfileById(db, input.recipient_profile_id);
+  if (!recipient || !(await areFriends(db, mine.id, recipient.id))) return c.json({ error: "not_friends" }, 403);
+  const countRows = await db.select({ total: count() }).from(socialMessages)
+    .where(and(eq(socialMessages.senderProfileId, mine.id), eq(socialMessages.recipientProfileId, recipient.id), isNull(socialMessages.deliveredAt)));
+  const queued = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
+  if (queued >= SOCIAL_MESSAGE_QUEUE_CAP) return c.json({ error: "queue_full", limit: SOCIAL_MESSAGE_QUEUE_CAP }, 429);
+  const row: SocialMessageDbRow = {
+    id: input.id, senderProfileId: mine.id, recipientProfileId: recipient.id,
+    ciphertext: input.ciphertext, nonce: input.nonce, sizeBytes: input.size_bytes,
+    createdAt: now, deliveredAt: null,
+    expiresAt: new Date(now.getTime() + SOCIAL_MESSAGE_RETENTION_DAYS * 86_400_000),
+  } as SocialMessageDbRow;
+  const inserted = await db.insert(socialMessages).values(row).onConflictDoNothing().returning();
+  if (inserted.length === 0) {
+    // Lost a race with a concurrent send of the same id: answer from
+    // the stored box exactly like the idempotent path above.
+    const raced = await findMessageById(db, input.id);
+    if (raced && raced.senderProfileId === mine.id && raced.recipientProfileId === recipient.id
+      && raced.ciphertext === input.ciphertext && raced.nonce === input.nonce) {
+      return c.json({ ok: true, id: raced.id, created_at: raced.createdAt.toISOString(), duplicate: true }, 200);
+    }
+    return c.json({ error: "message_id_conflict" }, 409);
+  }
+  return c.json({ ok: true, id: row.id, created_at: now.toISOString() }, 201);
+});
+
+app.get("/v1/social/messages", async (c) => {
+  const gate = await authenticateDataRequest(c.req.raw, "", "social:read", dbResolver);
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  if (!rateLimiter.allowSocialMessagePoll(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const publisher = socialPublisher(auth);
+  const profileKey = c.req.query("profile_key") ?? "";
+  const mine = publisher ? await findProfileByPublisherKey(found.db, publisher.publisherKeyId, profileKey) : null;
+  if (!mine) return c.json({ error: "not_found" }, 404);
+  // Opportunistic retention sweep (see sweepSocialMessages).
+  await sweepSocialMessages(found.db, new Date());
+  let offset = 0;
+  const cursorRaw = c.req.query("cursor");
+  if (cursorRaw !== undefined && cursorRaw !== "") {
+    if (!/^\d{1,9}$/.test(cursorRaw)) return c.json({ error: "invalid_cursor" }, 400);
+    offset = Number(cursorRaw);
+  }
+  // Only ever the caller's own undelivered boxes, oldest first.
+  const rows = await found.db.select().from(socialMessages)
+    .where(and(eq(socialMessages.recipientProfileId, mine.id), isNull(socialMessages.deliveredAt)))
+    .orderBy(socialMessages.createdAt, socialMessages.id)
+    .limit(SOCIAL_MESSAGE_PAGE_SIZE).offset(offset);
+  const messages = (rows as SocialMessageDbRow[]).map((r) => ({
+    id: r.id, sender_profile_id: r.senderProfileId, ciphertext: r.ciphertext, nonce: r.nonce,
+    size_bytes: r.sizeBytes, created_at: r.createdAt.toISOString(),
+  }));
+  const nextCursor = rows.length === SOCIAL_MESSAGE_PAGE_SIZE ? String(offset + rows.length) : null;
+  return c.json({ messages, next_cursor: nextCursor });
+});
+
+app.post("/v1/social/messages/ack", async (c) => {
+  const gate = await socialAuth(c, "social:write");
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = socialPublisher(auth);
+  if (!publisher) return c.json({ error: "shared_key_cannot_publish" }, 403);
+  if (!rateLimiter.allowSocialMessagePoll(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  const bodyText = gate.tokenBodyText ?? (await c.req.text());
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return c.json({ error: "invalid_json" }, 400); }
+  const validation = validateSocialMessageAck(parsed);
+  if (!validation.ok) return c.json({ error: "invalid_social_message_ack", details: validation.errors }, 400);
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const mine = await findProfileByPublisherKey(found.db, publisher.publisherKeyId, validation.value.profile_key);
+  if (!mine) return c.json({ error: "not_found" }, 404);
+  if (validation.value.ids.length === 0) return c.json({ ok: true, acked: 0 });
+  // Only boxes addressed to the caller, and only the first ack
+  // stamps: acking another profile's box id matches nothing and is
+  // ignored, not errored.
+  const updated = await found.db.update(socialMessages).set({ deliveredAt: new Date() })
+    .where(and(inArray(socialMessages.id, validation.value.ids), eq(socialMessages.recipientProfileId, mine.id), isNull(socialMessages.deliveredAt)))
+    .returning();
+  return c.json({ ok: true, acked: updated.length });
 });
 
 app.get("/v1/social/baselines", async (c) => {

@@ -734,6 +734,15 @@ export class RequestRateLimiter {
   allowSocialReclaim(bucket: string, now: Date): boolean {
     return this.allow("social-reclaim", bucket, HOUR_MS, 10, now);
   }
+  /** One POST /v1/social/messages attempt (Social IM send). */
+  allowSocialMessageSend(bucket: string, now: Date): boolean {
+    return this.allow("social-message-send", bucket, 60_000, 30, now);
+  }
+  /** One GET /v1/social/messages poll (Social IM receive). Acks ride
+   *  the same bucket: they are the second half of the receive flow. */
+  allowSocialMessagePoll(bucket: string, now: Date): boolean {
+    return this.allow("social-message-poll", bucket, 60_000, 60, now);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1574,6 +1583,47 @@ export function decodeBase64Url(
     return null;
   }
   return bytes;
+}
+
+const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Strict standard-base64 decode, the decodeBase64Url discipline for
+ * the classic alphabet: optional padding, but the value must
+ * re-encode to itself, so Node's lenient decoder cannot smuggle
+ * malformed input through. Returns null on anything malformed.
+ */
+export function decodeBase64Strict(
+  value: unknown,
+  expectedLength?: number,
+): Buffer | null {
+  if (typeof value !== "string" || !BASE64_SHAPE.test(value)) return null;
+  const unpadded = value.replace(/=+$/, "");
+  if (unpadded.length % 4 === 1) return null;
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(unpadded, "base64");
+  } catch {
+    return null;
+  }
+  if (bytes.toString("base64").replace(/=+$/, "") !== unpadded) return null;
+  if (expectedLength !== undefined && bytes.length !== expectedLength) {
+    return null;
+  }
+  return bytes;
+}
+
+/**
+ * Decode an opaque envelope field that a client may have encoded in
+ * either base64 alphabet (the sealed box is opaque to SIN; both
+ * alphabets are "base64" for validation purposes). Strict in
+ * whichever alphabet the value arrived in.
+ */
+export function decodeBase64Either(
+  value: unknown,
+  expectedLength?: number,
+): Buffer | null {
+  return decodeBase64Strict(value, expectedLength) ?? decodeBase64Url(value, expectedLength);
 }
 
 /** SHA-256 hex of a string or byte buffer. */
@@ -2554,6 +2604,17 @@ export const MAX_FRIENDS = 250;
 export const MAX_PENDING_OUTGOING = 50;
 export const MAX_SOCIAL_PRESENCE_BODY_BYTES = 4 * 1024;
 
+/* Social IM (migration 0018): sealed boxes SIN carries but can never
+ * read. The retention numbers live here, named, in one place. */
+export const MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES = 16 * 1024;
+export const SOCIAL_MESSAGE_NONCE_BYTES = 24;
+export const SOCIAL_MESSAGE_QUEUE_CAP = 500;
+export const SOCIAL_MESSAGE_RETENTION_DAYS = 30;
+export const SOCIAL_MESSAGE_DELIVERED_GRACE_HOURS = 24;
+export const SOCIAL_MESSAGE_PAGE_SIZE = 100;
+export const MAX_SOCIAL_MESSAGE_ACK_IDS = 500;
+export const MAX_SOCIAL_MESSAGE_BODY_BYTES = 64 * 1024;
+
 export const RESERVED_HANDLES = new Set([
   "admin","administrator","soulsync","metasync","sin","ssync","support","help","official","staff","mod","moderator","system","root","api","connect","discover","social","friends","explore","about","privacy","terms",
 ]);
@@ -2590,6 +2651,11 @@ export interface SocialProfilePublishInput {
   show_top_plays: boolean;
   show_playlists: boolean;
   owner_public_key: string;
+  // The companion X25519 encryption key (Social IM). Same tri-state
+  // as the look fields: undefined = absent (update keeps the stored
+  // key, create stores null), null = explicitly cleared (messaging
+  // off), a string = the published key.
+  enc_public_key: string | null | undefined;
   owner_proof?: SocialOwnerProof;
   stats_snapshot: Record<string, unknown>;
   playlist_entry_keys: string[];
@@ -2671,7 +2737,7 @@ export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<st
   return raw as Record<string, unknown>;
 }
 
-const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
+const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","enc_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
 
 export function validateSocialProfilePublish(input: unknown): SocialValidationResult {
   const errors: string[] = [];
@@ -2717,6 +2783,10 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     if (input[f] !== undefined && !isBool(input[f])) errors.push(`${f} must be a boolean`);
   }
   if (typeof input.owner_public_key !== "string" || !decodeBase64Url(input.owner_public_key, 32)) errors.push("owner_public_key must be a base64url 32-byte Ed25519 public key");
+  if (input.enc_public_key !== undefined && input.enc_public_key !== null
+    && (typeof input.enc_public_key !== "string" || !decodeBase64Url(input.enc_public_key, 32))) {
+    errors.push("enc_public_key must be a base64url 32-byte X25519 public key");
+  }
   let ownerProof: SocialOwnerProof | undefined;
   if (input.owner_proof !== undefined) {
     if (!isPlainObject(input.owner_proof)) errors.push("owner_proof must be an object");
@@ -2753,6 +2823,7 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     show_top_plays: (input.show_top_plays as boolean | undefined) ?? true,
     show_playlists: (input.show_playlists as boolean | undefined) ?? true,
     owner_public_key: input.owner_public_key as string,
+    enc_public_key: input.enc_public_key === undefined ? undefined : (input.enc_public_key as string | null),
     ...(ownerProof ? { owner_proof: ownerProof } : {}),
     stats_snapshot: stats,
     playlist_entry_keys: playlistKeys,
@@ -2813,6 +2884,83 @@ export function validateSocialBaselines(input: unknown): { ok: true; value: { we
   return { ok: true, value: { week: input.week as string, genre_shares: input.genre_shares as Record<string, number>, obscurity_bands: input.obscurity_bands as Record<string, number> } };
 }
 
+/* Social IM envelopes (migration 0018). SIN validates shape only —
+ * the box is sealed, so content rules (the 4,000-char plaintext cap)
+ * are the client's; the wire bounds live here because SIN can enforce
+ * them without seeing plaintext. */
+
+export interface SocialMessageSendInput {
+  profile_key: string;
+  recipient_profile_id: string;
+  id: string;
+  ciphertext: string;
+  nonce: string;
+  /** Decoded ciphertext length, stored so limits never decode. */
+  size_bytes: number;
+  timestamp: number;
+  nonce_token: string;
+}
+export type SocialMessageSendValidationResult =
+  | { ok: true; value: SocialMessageSendInput }
+  | { ok: false; errors: string[] };
+
+const SOCIAL_MESSAGE_UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SOCIAL_PROFILE_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function validateSocialMessageSend(input: unknown): SocialMessageSendValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  const allowed = ["profile_key","recipient_profile_id","id","ciphertext","nonce","timestamp","nonce_token"];
+  for (const k of Object.keys(input)) if (!allowed.includes(k)) errors.push(`unknown field: ${k}`);
+  if (typeof input.profile_key !== "string" || !SOCIAL_PROFILE_KEY_PATTERN.test(input.profile_key)) errors.push("profile_key must be a string matching the profile key pattern");
+  if (typeof input.recipient_profile_id !== "string" || input.recipient_profile_id.length === 0 || input.recipient_profile_id.length > 128) errors.push("recipient_profile_id must be a non-empty string of at most 128 chars");
+  if (typeof input.id !== "string" || !SOCIAL_MESSAGE_UUID_PATTERN.test(input.id)) errors.push("id must be a UUID");
+  const cipher = decodeBase64Either(input.ciphertext);
+  if (!cipher) errors.push("ciphertext must be valid base64");
+  else if (cipher.length === 0 || cipher.length > MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES) errors.push(`ciphertext must decode to between 1 and ${MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES} bytes`);
+  const nonce = decodeBase64Either(input.nonce, SOCIAL_MESSAGE_NONCE_BYTES);
+  if (!nonce) errors.push(`nonce must be base64 decoding to exactly ${SOCIAL_MESSAGE_NONCE_BYTES} bytes`);
+  if (typeof input.timestamp !== "number" || !Number.isSafeInteger(input.timestamp)) errors.push("timestamp must be an integer (unix seconds)");
+  if (typeof input.nonce_token !== "string" || input.nonce_token.length < 8 || input.nonce_token.length > 128) errors.push("nonce_token must be a string of 8 to 128 chars");
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    profile_key: input.profile_key as string,
+    recipient_profile_id: input.recipient_profile_id as string,
+    id: (input.id as string).toLowerCase(),
+    ciphertext: input.ciphertext as string,
+    nonce: input.nonce as string,
+    size_bytes: cipher!.length,
+    timestamp: input.timestamp as number,
+    nonce_token: input.nonce_token as string,
+  }};
+}
+
+export interface SocialMessageAckInput {
+  profile_key: string;
+  ids: string[];
+}
+export type SocialMessageAckValidationResult =
+  | { ok: true; value: SocialMessageAckInput }
+  | { ok: false; errors: string[] };
+
+export function validateSocialMessageAck(input: unknown): SocialMessageAckValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  for (const k of Object.keys(input)) if (!["profile_key","ids"].includes(k)) errors.push(`unknown field: ${k}`);
+  if (typeof input.profile_key !== "string" || !SOCIAL_PROFILE_KEY_PATTERN.test(input.profile_key)) errors.push("profile_key must be a string matching the profile key pattern");
+  let ids: string[] = [];
+  if (!Array.isArray(input.ids)) errors.push("ids must be an array");
+  else if (input.ids.length > MAX_SOCIAL_MESSAGE_ACK_IDS) errors.push(`ids exceeds max of ${MAX_SOCIAL_MESSAGE_ACK_IDS}`);
+  else {
+    for (const [i, id] of input.ids.entries()) {
+      if (typeof id !== "string" || !SOCIAL_MESSAGE_UUID_PATTERN.test(id)) errors.push(`ids[${i}] must be a UUID`);
+      else ids.push(id.toLowerCase());
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { profile_key: input.profile_key as string, ids } };
+}
+
 export function socialSearchText(handle: string, displayName: string): string {
   return `${handle} ${displayName}`.toLowerCase();
 }
@@ -2825,7 +2973,7 @@ export interface SocialProfileRowLike {
   templateId: string | null; accent: string | null;
   visibility: string; friendCode: string;
   showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
-  ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[];
+  ownerPublicKey: string; encPublicKey: string | null; statsSnapshot: unknown; playlistEntryKeys: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface SocialPresenceRowLike {
@@ -2846,6 +2994,9 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
     avatar_data_url: row.avatarDataUrl, avatar_color: row.avatarColor,
     // checked again on the way out: a name this version doesn't know is the default
     template_id: lookIn(SOCIAL_TEMPLATES, row.templateId) ?? SOCIAL_TEMPLATES[0], accent: lookIn(SOCIAL_ACCENTS, row.accent),
+    // public data by design (it exists to be fetched so friends can
+    // seal messages to it); null means messaging is not enabled
+    enc_public_key: row.encPublicKey ?? null,
     visibility: row.visibility, node_fingerprint: nodeFingerprint,
   };
   if (viewer.isOwner) {
