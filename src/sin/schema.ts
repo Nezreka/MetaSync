@@ -355,6 +355,14 @@ export const socialProfiles = pgTable(
     // profile has not enabled messaging. Public data — it exists to
     // be fetched, the opposite of the owner key.
     encPublicKey: text("enc_public_key"),
+    // migration 0019. SIN City created avatars: which face the profile
+    // wears ("created"; null = the photo face), the recipe for it (JSON
+    // text: a style name plus one part index per category; null = no
+    // created avatar), and the town zone the avatar stands in (null =
+    // the plaza). Names and ranges are checked in logic.ts.
+    avatarKind: text("avatar_kind"),
+    avatarRecipe: text("avatar_recipe"),
+    avatarZone: text("avatar_zone"),
     statsSnapshot: jsonb("stats_snapshot").notNull().default({}),
     playlistEntryKeys: jsonb("playlist_entry_keys").$type<string[]>().notNull().default([]),
     searchText: text("search_text").notNull(),

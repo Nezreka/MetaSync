@@ -32,6 +32,7 @@ psql "$DATABASE_URL_UNPOOLED" -f db/migrations/0001_sin_init.sql
 | `0016_social_profiles.sql` | Social: `social_profiles`, `social_handle_holds`, `social_presence`, `social_friendships`, `social_baselines`, `social_request_nonces`. **Apply before deploying the matching backend.** |
 | `0017_social_profile_looks.sql` | `social_profiles.template_id` and `accent` (how a profile page is dressed; names from a fixed list, both nullable). **Apply before deploying the matching backend**: it names both columns in every read of a profile, so without them every social call fails. Harmless for the old backend. |
 | `0018_social_messages.sql` | Social IM: `social_profiles.enc_public_key` (companion X25519 key, nullable) and `social_messages` (sealed-box queue: ciphertext + routing fields only, FK cascade both directions, recipient and expiry indexes). **Apply before deploying the matching backend**: profile reads name the new column. Harmless for the old backend otherwise. |
+| `0019_avatar_recipe.sql` | SIN City avatars: `social_profiles.avatar_kind`, `avatar_recipe` and `avatar_zone` (which face a profile wears, the created avatar's recipe as JSON, and the town zone it stands in; names and part ranges from fixed lists in the backend, all nullable). **Apply before deploying the matching backend**: profile reads name the new columns. Harmless for the old backend otherwise. |
 
 There is no `0011`: it belonged to a metadata claims-ingest design that
 never shipped.
