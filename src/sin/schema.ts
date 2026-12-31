@@ -476,3 +476,43 @@ export const mbResolutions = pgTable("mb_resolutions", {
     .notNull()
     .defaultNow(),
 });
+
+/**
+ * Social safety (migration 0020). What people report: the operator reads
+ * these on the portal's admin page. `messages` holds only what the
+ * reporter ticked; SIN cannot read a message by itself. No references: a
+ * report outlives the profile it is about and the one who wrote it.
+ */
+export const socialReports = pgTable(
+  "social_reports",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    reason: text("reason").notNull(),
+    note: text("note").notNull().default(""),
+    targetId: text("target_id").notNull(),
+    targetPublisherKeyId: text("target_publisher_key_id").notNull(),
+    snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull().default({}),
+    messages: jsonb("messages").$type<{ mine: boolean; text: string; sent_at: string }[]>().notNull().default([]),
+    reporterPublisherKeyId: text("reporter_publisher_key_id").notNull(),
+    reporterHandle: text("reporter_handle").notNull().default(""),
+    status: text("status").notNull().default("open"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("social_reports_open_uq")
+      .on(t.reporterPublisherKeyId, t.kind, t.targetId)
+      .where(sql`${t.status} = 'open'`),
+    index("social_reports_status_idx").on(t.status, t.createdAt.desc()),
+  ],
+);
+
+/** What the operator removed (migration 0020): it can't be published
+ *  again, and SoulSync publishes by itself every day. */
+export const socialTakedowns = pgTable("social_takedowns", {
+  key: text("key").primaryKey(),
+  kind: text("kind").notNull(),
+  label: text("label").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});

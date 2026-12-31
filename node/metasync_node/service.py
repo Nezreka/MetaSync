@@ -1968,6 +1968,34 @@ class NodeService:
         return payload, status
 
     @_social_locked
+    def local_social_block(self, profile_key: str, target_handle: str) -> tuple[dict[str, Any], int]:
+        """POST /local/social/friends/block: block a person by @handle,
+        friend or not; invalidates the friends cache."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        if not target_handle:
+            return {"ok": False, "error": "target_handle_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.block_social_profile(profile_key, target_handle))
+        if payload.get("ok"):
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    @_social_locked
+    def local_social_report(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/reports: hand a report to every pool. A
+        pool that doesn't know the profile or playlist answers
+        not_found; one that does is enough. Nothing of it is kept or
+        logged here: it can hold messages the reporter chose to send."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(body, dict) or not body.get("kind"):
+            return {"ok": False, "error": "kind_required"}, 400
+        return self._social_write(lambda c: c.send_social_report(body))
+
+    @_social_locked
     def local_social_send_message(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """POST /local/social/messages: queue one sealed box for a
         friend of one of our profiles. The body is the SIN envelope

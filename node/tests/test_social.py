@@ -68,6 +68,8 @@ class FakePoolClient:
         self.messages_sent: list[dict] = []
         self.message_fetches: list[tuple] = []
         self.message_acks: list[tuple] = []
+        self.blocks: list[tuple] = []
+        self.reports: list[dict] = []
         self.messages_result = {"messages": [], "next_cursor": None}
 
     def _maybe_raise(self, name):
@@ -143,6 +145,16 @@ class FakePoolClient:
     def remove_social_friend(self, profile_key, friendship_id):
         self._maybe_raise("remove_social_friend")
         self.friend_removals.append((profile_key, friendship_id))
+        return {"ok": True}
+
+    def block_social_profile(self, profile_key, target_handle):
+        self._maybe_raise("block")
+        self.blocks.append((profile_key, target_handle))
+        return {"ok": True, "status": "blocked", "friendship_id": "f9"}
+
+    def send_social_report(self, payload):
+        self._maybe_raise("report")
+        self.reports.append(payload)
         return {"ok": True}
 
     def send_social_message(self, payload):
@@ -267,6 +279,11 @@ class TestLocalSocialAuth(SocialCase):
         self.assertEqual(c.get("/local/social/messages?profile_key=pk-alice").status_code, 401)
         self.assertEqual(c.post("/local/social/messages/ack",
                                 json={"profile_key": "pk-alice", "ids": []}).status_code, 401)
+        self.assertEqual(c.post("/local/social/friends/block",
+                                json={"profile_key": "pk-alice",
+                                      "target_handle": "bob"}).status_code, 401)
+        self.assertEqual(c.post("/local/social/reports",
+                                json={"kind": "profile", "handle": "bob"}).status_code, 401)
         self.assertEqual(
             c.post("/local/social/profile", json=PROFILE_BODY,
                    headers={"Authorization": "Bearer wrong"}).status_code, 401)
@@ -319,6 +336,11 @@ class TestNoPoolConfigured(unittest.TestCase):
                 client.get("/local/social/messages?profile_key=pk-alice", headers=auth),
                 client.post("/local/social/messages/ack",
                             json={"profile_key": "pk-alice", "ids": ["m1"]}, headers=auth),
+                client.post("/local/social/friends/block",
+                            json={"profile_key": "pk-alice", "target_handle": "bob"},
+                            headers=auth),
+                client.post("/local/social/reports",
+                            json={"kind": "profile", "handle": "bob"}, headers=auth),
             ]
             for res in cases:
                 self.assertEqual(res.status_code, 400)
@@ -1034,6 +1056,36 @@ class TestLocalSocialMessages(SocialCase):
         self.assertEqual(self.clients["sin"].message_acks, [])
 
 
+class TestBlockAndReport(SocialCase):
+    REPORT = {"kind": "messages", "reason": "harassment", "profile_key": "pk-alice", "handle": "bob",
+              "messages": [{"mine": False, "text": "go away", "sent_at": "2026-12-30T10:00:00Z"}]}
+
+    def test_a_block_goes_out_and_the_friend_list_is_read_again(self):
+        self.client.get("/local/social/friends?profile_key=pk-alice", headers=self.auth)
+        res = self.client.post("/local/social/friends/block", headers=self.auth,
+                               json={"profile_key": "pk-alice", "target_handle": "bob"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.clients["sin"].blocks, [("pk-alice", "bob")])
+        self.assertEqual(self.service._social_friends_cache, {})
+
+    def test_a_block_needs_both_ends(self):
+        for body, code in (({"target_handle": "bob"}, "profile_key_required"),
+                           ({"profile_key": "pk-alice"}, "target_handle_required")):
+            res = self.client.post("/local/social/friends/block", headers=self.auth, json=body)
+            self.assertEqual((res.status_code, res.get_json()["error"]), (400, code))
+        self.assertEqual(self.clients["sin"].blocks, [])
+
+    def test_a_report_is_forwarded_untouched(self):
+        res = self.client.post("/local/social/reports", headers=self.auth, json=self.REPORT)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.clients["sin"].reports, [self.REPORT])
+
+    def test_a_report_without_a_kind_goes_nowhere(self):
+        res = self.client.post("/local/social/reports", headers=self.auth, json={"handle": "bob"})
+        self.assertEqual((res.status_code, res.get_json()["error"]), (400, "kind_required"))
+        self.assertEqual(self.clients["sin"].reports, [])
+
+
 class TestPoolClientSocial(unittest.TestCase):
     def _client(self, session) -> PoolClient:
         return PoolClient(
@@ -1051,8 +1103,32 @@ class TestPoolClientSocial(unittest.TestCase):
                    "request_social_friend", "respond_social_friend",
                    "remove_social_friend", "get_social_baselines",
                    "send_social_message", "fetch_social_messages",
-                   "ack_social_messages"):
+                   "ack_social_messages", "block_social_profile",
+                   "send_social_report"):
             self.assertIn(op, NODE_OPERATIONS)
+
+    def test_block_and_report_post_to_their_paths(self):
+        session = StubSession({
+            ("POST", "/v1/social/friends/block"): (201, {"ok": True, "friendship_id": "f1"}),
+            ("POST", "/v1/social/reports"): (201, {"ok": True}),
+        })
+        client = self._client(session)
+        self.assertEqual(client.block_social_profile("pk", "bob")["friendship_id"], "f1")
+        client.send_social_report({"kind": "profile", "reason": "spam", "handle": "bob"})
+        self.assertEqual(json.loads(session.calls[0][2]), {"profile_key": "pk", "target_handle": "bob"})
+        self.assertEqual(json.loads(session.calls[1][2]), {"kind": "profile", "reason": "spam", "handle": "bob"})
+
+    def test_a_pool_without_the_routes_is_told_apart_from_a_person_who_is_gone(self):
+        for answer, code in (("404 Not Found", "not_supported"), ({"error": "not_found"}, "not_found")):
+            client = self._client(StubSession({
+                ("POST", "/v1/social/friends/block"): (404, answer),
+                ("POST", "/v1/social/reports"): (404, answer),
+            }))
+            for call in (lambda: client.block_social_profile("pk", "bob"),
+                         lambda: client.send_social_report({"kind": "profile"})):
+                with self.assertRaises(PoolError) as ctx:
+                    call()
+                self.assertEqual(ctx.exception.code, code)
 
     def test_message_send_posts_the_envelope_verbatim(self):
         session = StubSession({("POST", "/v1/social/messages"): (201, {"ok": True, "id": "m1"})})

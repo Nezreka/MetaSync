@@ -731,6 +731,10 @@ export class RequestRateLimiter {
   allowFriendRequest(bucket: string, now: Date): boolean {
     return this.allow("friend-request", bucket, HOUR_MS, 20, now);
   }
+  /** One POST /v1/social/reports attempt. */
+  allowSocialReport(bucket: string, now: Date): boolean {
+    return this.allow("social-report", bucket, HOUR_MS, 10, now);
+  }
   allowSocialReclaim(bucket: string, now: Date): boolean {
     return this.allow("social-reclaim", bucket, HOUR_MS, 10, now);
   }
@@ -2991,6 +2995,83 @@ export function validateSocialPresence(input: unknown): SocialPresenceValidation
     position_ms: (input.position_ms as number | undefined) ?? 0,
     paused: (input.paused as boolean | undefined) ?? false,
   }};
+}
+
+/* ------------------------------------------------------------------ */
+/* Reports (migration 0020)                                            */
+/* ------------------------------------------------------------------ */
+
+export const SOCIAL_REPORT_KINDS = ["profile", "playlist", "messages"] as const;
+export const SOCIAL_REPORT_REASONS = ["spam", "harassment", "hate", "sexual", "violence", "child_safety", "impersonation", "copyright", "other"] as const;
+export type SocialReportKind = (typeof SOCIAL_REPORT_KINDS)[number];
+/** Ten messages of 4,000 characters, four bytes each at worst. */
+export const MAX_SOCIAL_REPORT_BODY_BYTES = 192 * 1024;
+export const MAX_SOCIAL_REPORT_NOTE_CHARS = 500;
+export const MAX_SOCIAL_REPORT_MESSAGES = 10;
+export const MAX_SOCIAL_REPORT_MESSAGE_CHARS = 4000;
+/** A closed report, and the messages in it, are deleted after this. */
+export const SOCIAL_REPORT_KEEP_DAYS = 90;
+
+export interface SocialReportInput {
+  kind: SocialReportKind;
+  reason: string;
+  note: string;
+  /** the reporter's own profile here. A playlist can be reported without one */
+  profile_key: string | null;
+  handle: string | null;
+  playlist_id: string | null;
+  messages: { mine: boolean; text: string; sent_at: string }[];
+}
+
+/** People write in lines; everything else a string may not hold stays out. */
+function isWrittenText(value: unknown, maxChars: number): value is string {
+  return typeof value === "string" && value.length <= maxChars && !hasUnsafeStringChars(value.replace(/[\r\n\t]/g, " "));
+}
+
+export function validateSocialReport(input: unknown): { ok: true; value: SocialReportInput } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  const allowed = ["kind", "reason", "note", "profile_key", "handle", "playlist_id", "messages"];
+  for (const k of Object.keys(input)) if (!allowed.includes(k)) errors.push(`unknown field: ${k}`);
+  const kind = input.kind as SocialReportKind;
+  if (!SOCIAL_REPORT_KINDS.includes(kind)) errors.push(`kind must be one of: ${SOCIAL_REPORT_KINDS.join(", ")}`);
+  if (!(SOCIAL_REPORT_REASONS as readonly unknown[]).includes(input.reason)) errors.push(`reason must be one of: ${SOCIAL_REPORT_REASONS.join(", ")}`);
+  if (input.note !== undefined && !isWrittenText(input.note, MAX_SOCIAL_REPORT_NOTE_CHARS)) errors.push(`note must be text of at most ${MAX_SOCIAL_REPORT_NOTE_CHARS} chars`);
+  if (input.profile_key !== undefined && !isNonBlankString(input.profile_key, 128)) errors.push("profile_key must be a non-empty string of at most 128 chars");
+  if (kind === "playlist") {
+    if (!isNonBlankString(input.playlist_id, 128)) errors.push("playlist_id is required");
+  } else if (!isNonBlankString(input.handle, 64)) errors.push("handle is required");
+  const messages: SocialReportInput["messages"] = [];
+  if (input.messages !== undefined) {
+    if (kind !== "messages") errors.push("messages belong to a report about messages");
+    else if (!Array.isArray(input.messages) || input.messages.length > MAX_SOCIAL_REPORT_MESSAGES) errors.push(`messages must be a list of at most ${MAX_SOCIAL_REPORT_MESSAGES}`);
+    else for (const m of input.messages) {
+      if (!isPlainObject(m) || !isBool(m.mine) || !isWrittenText(m.text, MAX_SOCIAL_REPORT_MESSAGE_CHARS) || typeof m.sent_at !== "string" || Number.isNaN(Date.parse(m.sent_at))) {
+        errors.push("a message needs mine, text and sent_at");
+        break;
+      }
+      messages.push({ mine: m.mine, text: m.text, sent_at: new Date(m.sent_at).toISOString() });
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    kind,
+    reason: input.reason as string,
+    note: ((input.note as string | undefined) ?? "").trim(),
+    profile_key: (input.profile_key as string | undefined) ?? null,
+    handle: kind === "playlist" ? null : (input.handle as string).trim().toLowerCase(),
+    playlist_id: kind === "playlist" ? (input.playlist_id as string).trim() : null,
+    messages,
+  }};
+}
+
+/** What a removed profile or playlist is known by, whatever it is called
+ *  now. The portal's admin page writes the same keys. */
+export function profileTakedownKey(ownerPublicKey: string): string {
+  return `profile:${ownerPublicKey}`;
+}
+export function playlistTakedownKey(publisherKeyId: string, entryKey: string): string {
+  return `playlist:${publisherKeyId}:${entryKey}`;
 }
 
 export function validateSocialBaselines(input: unknown): { ok: true; value: { week: string; genre_shares: Record<string, number>; obscurity_bands: Record<string, number> } } | { ok: false; errors: string[] } {

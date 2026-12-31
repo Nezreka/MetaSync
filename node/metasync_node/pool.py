@@ -21,6 +21,9 @@ PERMISSION MODEL (Boulder's rule), enforced HERE, on the node's side:
     POST /v1/social/friends/request, /v1/social/friends/respond,
     DELETE /v1/social/friends/:id  (mutate this node's OWN profiles'
                            friendships)
+    POST /v1/social/friends/block  (block a person by handle)
+    POST /v1/social/reports  (report a profile, a playlist or
+                           messages to the pool's operator)
     POST /v1/social/messages, POST /v1/social/messages/ack,
     GET  /v1/social/messages  (carry sealed IM boxes for this node's
                            OWN profiles — ciphertext only, the node
@@ -67,6 +70,7 @@ NODE_OPERATIONS = (
     "request_social_friend", "respond_social_friend",
     "remove_social_friend", "get_social_baselines",
     "send_social_message", "fetch_social_messages", "ack_social_messages",
+    "block_social_profile", "send_social_report",
 )
 ADMIN_OPERATIONS = ("post_aggregate", "publish_playlists")
 
@@ -640,6 +644,14 @@ class PoolClient:
             status=status,
             code=code if isinstance(code, str) else None)
 
+    def _newer_social_error(self, what: str, status: int, body: Any) -> PoolError:
+        """For routes a pool may not have yet: its bare 404 (no code)
+        says "too old", a coded one says the target is gone."""
+        err = self._social_error(what, status, body)
+        if status == 404 and not err.code:
+            err.code = "not_supported"
+        return err
+
     def publish_social_profile(self, profile_key: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Publish (or update) one of this node's OWN social profiles."""
         self._require("publish_social_profile")
@@ -841,6 +853,27 @@ class PoolClient:
                 f"pool {self.name} has no social friendship '{friendship_id}'", status=404)
         if status >= 400:
             raise self._social_error("social friend removal", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def block_social_profile(self, profile_key: str, target_handle: str) -> dict[str, Any]:
+        """Block a person by @handle for one of our profiles, friend or
+        not. remove_social_friend lifts it again."""
+        self._require("block_social_profile")
+        if not profile_key:
+            raise ValueError("a block needs a profile_key")
+        status, body = self._request("POST", "/v1/social/friends/block", {
+            "profile_key": profile_key, "target_handle": target_handle})
+        if status >= 400:
+            raise self._newer_social_error("social block", status, body)
+        return body if isinstance(body, dict) else {}
+
+    def send_social_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Report a profile, a catalog playlist or messages to the
+        pool's operator. SoulSync's payload is forwarded untouched."""
+        self._require("send_social_report")
+        status, body = self._request("POST", "/v1/social/reports", payload)
+        if status >= 400:
+            raise self._newer_social_error("social report", status, body)
         return body if isinstance(body, dict) else {}
 
     def send_social_message(self, payload: dict[str, Any]) -> dict[str, Any]:
