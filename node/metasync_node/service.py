@@ -1968,6 +1968,74 @@ class NodeService:
         return payload, status
 
     @_social_locked
+    def local_social_block(self, profile_key: str, target_handle: str) -> tuple[dict[str, Any], int]:
+        """POST /local/social/friends/block: block a person by @handle,
+        friend or not; invalidates the friends cache."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        if not target_handle:
+            return {"ok": False, "error": "target_handle_required"}, 400
+        payload, status = self._social_write(
+            lambda c: c.block_social_profile(profile_key, target_handle))
+        if payload.get("ok"):
+            self._invalidate_social_friends_cache()
+        return payload, status
+
+    @_social_locked
+    def local_social_report(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/reports: hand a report to every pool. A
+        pool that doesn't know the profile or playlist answers
+        not_found; one that does is enough. Nothing of it is kept or
+        logged here: it can hold messages the reporter chose to send."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(body, dict) or not body.get("kind"):
+            return {"ok": False, "error": "kind_required"}, 400
+        return self._social_write(lambda c: c.send_social_report(body))
+
+    @_social_locked
+    def local_social_send_message(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """POST /local/social/messages: queue one sealed box for a
+        friend of one of our profiles. The body is the SIN envelope
+        verbatim (profile_key, recipient_profile_id, id, ciphertext,
+        nonce, timestamp, nonce_token) — SoulSync seals, the node
+        forwards untouched, the pool enforces friends-only. A coded
+        refusal (not_friends, queue_full) surfaces with its code via
+        the write fan-out; a duplicate send is the pool's success."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not isinstance(body, dict) or not str(body.get("profile_key") or ""):
+            return {"ok": False, "error": "profile_key_required"}, 400
+        return self._social_write(lambda c: c.send_social_message(body))
+
+    @_social_locked
+    def local_social_fetch_messages(self, profile_key: str, cursor: str = "") -> tuple[dict[str, Any], int]:
+        """GET /local/social/messages: one page of undelivered sealed
+        boxes addressed to one of our profiles, oldest first."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        return self._social_read(
+            lambda c: c.fetch_social_messages(profile_key, cursor))
+
+    @_social_locked
+    def local_social_ack_messages(self, profile_key: str, ids: Any) -> tuple[dict[str, Any], int]:
+        """POST /local/social/messages/ack: tell every pool the named
+        boxes are stored locally; the pools stamp them and sweep them
+        after the grace window. Ids not addressed to this profile are
+        ignored pool-side."""
+        if not self.pools():
+            return {"ok": False, "error": "no_pool_configured"}, 400
+        if not profile_key:
+            return {"ok": False, "error": "profile_key_required"}, 400
+        clean = [str(i) for i in ids] if isinstance(ids, list) else []
+        return self._social_write(
+            lambda c: c.ack_social_messages(profile_key, clean))
+
+    @_social_locked
     def local_social_baselines(self) -> tuple[dict[str, Any], int]:
         """GET /local/social/baselines: the pool's global genre /
         obscurity baselines, cached in memory for
@@ -2281,17 +2349,44 @@ class NodeService:
     def hear_status(self) -> dict[str, Any]:
         """GET /local/hear/status: real counts and bytes from the
         store, the folder they live in, and the answering toggle.
-        An uncreated store reports zeros without creating the file."""
+        An uncreated store reports zeros without creating the file, and
+        so does one that can't be opened, with the reason."""
         store = self._hear_store_obj()
-        counts = store.status()
+        error = None
+        try:
+            counts = store.status()
+        except HearError as err:
+            error = str(err)
+            counts = {"tracks": 0, "landmarks": 0, "bytes_used": 0}
         return {
-            "ok": True,
+            "ok": error is None,
+            **({"error": error} if error else {}),
             "tracks": counts["tracks"],
             "landmarks": counts["landmarks"],
             "bytes_used": counts["bytes_used"],
             "data_dir": str(store.dir),
             "answering_enabled": self.hear_answering(),
         }
+
+    def hear_activity(self) -> dict[str, Any]:
+        """GET /api/hear-activity: the live Hear page's poll — the
+        hear_status counters plus the store's recent-activity ring
+        (newest first) and the last minute's ingest pace."""
+        status = self.hear_status()
+        activity = self._hear_store_obj().activity
+        status["events"] = activity.events()
+        status["ingests_last_minute"] = activity.ingests_last_minute()
+        return status
+
+    def _record_hear_activity(self, kind: str, **fields: Any) -> None:
+        """Feed the live Hear page from a seam that holds no store
+        of its own. Best-effort by construction — the ring never
+        raises, and a store that cannot be built here must not
+        fail the work being observed either."""
+        try:
+            self._hear_store_obj().activity.record(kind, **fields)
+        except Exception:  # noqa: BLE001 - observing must never break the work
+            pass
 
     @staticmethod
     def _hear_format_version(payload: dict[str, Any]) -> int:
@@ -2421,6 +2516,10 @@ class NodeService:
                 f" {HEAR_MAX_QUERY_BLOB_BYTES}-byte ceiling")
         hit = self._hear_store_obj().match(blob)
         if hit is not None:
+            self._record_hear_activity(
+                "identify", result="hit", source="local",
+                title=hit["recording"].get("title"),
+                artist=hit["recording"].get("artist"))
             return {
                 "ok": True,
                 "tier": "match",
@@ -2431,6 +2530,8 @@ class NodeService:
                 "margin": hit["best"] - hit["second_best"],
                 "witnesses": 1,
                 "blob_digest": hit["blob_digest"],
+                # where the song was when the listening began
+                "at_s": hit["at_s"],
             }
         if payload.get("network"):
             # L5, the contract's enforcement split, stated plainly:
@@ -2443,9 +2544,15 @@ class NodeService:
             merged = self._hear_querier_obj().ask(
                 landmarks_b64, payload.get("duration_s"))
             if merged.get("tier") in ("match", "likely"):
+                recording = merged.get("recording") or {}
+                self._record_hear_activity(
+                    "identify", result="hit", source="network",
+                    title=recording.get("title"),
+                    artist=recording.get("artist"))
                 return {"ok": True, **{
                     k: v for k, v in merged.items()
                     if k != "asked_network"}}
+        self._record_hear_activity("identify", result="miss")
         return {"ok": True, "tier": "none"}
 
     def meta_store(self) -> MetaStore:

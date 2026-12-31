@@ -35,7 +35,9 @@ MACHINE_POST_PATHS = frozenset({
     "/local/social/profile", "/local/social/profile/reclaim",
     "/local/social/profile/rotate-code", "/local/social/presence",
     "/local/social/friends/request", "/local/social/friends/respond",
-    "/local/social/friends/remove",
+    "/local/social/friends/remove", "/local/social/friends/block",
+    "/local/social/reports",
+    "/local/social/messages", "/local/social/messages/ack",
 })
 
 LOGIN_MAX_FAILURES = 5
@@ -225,6 +227,16 @@ def create_app(service: NodeService) -> Flask:
             "expires_at": pairing.get("expires_at"),
         }
 
+    @app.get("/api/hear-activity")
+    @login_required
+    def hear_activity():
+        # The Hear page's live poll. A UI-session route like the
+        # other /api polls (report-job, pairing-status), NOT a
+        # /local route: the browser never holds the local API key,
+        # and this payload is the node's own activity, for the
+        # node's own admin.
+        return service.hear_activity()
+
     @app.post("/local-keys/regenerate")
     @login_required
     def local_key_regenerate():
@@ -400,7 +412,8 @@ def create_app(service: NodeService) -> Flask:
     @app.get("/local/hear/status")
     @local_key_required
     def local_hear_status():
-        return service.hear_status()
+        status = service.hear_status()
+        return status, 200 if status["ok"] else 503
 
     @app.post("/local/hear/config")
     @local_key_required
@@ -534,6 +547,46 @@ def create_app(service: NodeService) -> Flask:
             str(body.get("profile_key") or ""),
             str(body.get("friendship_id") or ""),
         )
+        return payload, status
+
+    @app.post("/local/social/friends/block")
+    @local_key_required
+    def local_social_friends_block():
+        body = _json_body()
+        payload, status = service.local_social_block(
+            str(body.get("profile_key") or ""),
+            str(body.get("target_handle") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/reports")
+    @local_key_required
+    def local_social_reports():
+        # SoulSync's report is forwarded untouched, like a sealed box
+        payload, status = service.local_social_report(_json_body())
+        return payload, status
+
+    @app.post("/local/social/messages")
+    @local_key_required
+    def local_social_messages_send():
+        # Sealed-box send: SoulSync's envelope is forwarded untouched;
+        # the node never inspects ciphertext.
+        payload, status = service.local_social_send_message(_json_body())
+        return payload, status
+
+    @app.get("/local/social/messages")
+    @local_key_required
+    def local_social_messages_fetch():
+        payload, status = service.local_social_fetch_messages(
+            request.args.get("profile_key", ""), request.args.get("cursor", ""))
+        return payload, status
+
+    @app.post("/local/social/messages/ack")
+    @local_key_required
+    def local_social_messages_ack():
+        body = _json_body()
+        payload, status = service.local_social_ack_messages(
+            str(body.get("profile_key") or ""), body.get("ids"))
         return payload, status
 
     @app.get("/local/social/baselines")
@@ -704,7 +757,10 @@ def create_app(service: NodeService) -> Flask:
             return redirect(url_for("hear_settings"))
         return render_template(
             "hear.html",
-            hear=service.hear_status(),
+            # hear_activity is hear_status plus the live feed, so
+            # the page's first paint already shows recent events;
+            # the poll then keeps it current without a reload.
+            hear=service.hear_activity(),
             hear_data_dir_setting=store.settings.get("hear_data_dir") or "",
             default_dir=str(store.dir),
         )

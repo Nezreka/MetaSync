@@ -1620,7 +1620,9 @@ and a user who never enables Social has **zero rows** in any of them.
 **What a social profile stores on the backend** (migration 0016,
 `social_profiles`): one row per `(publisher_key_id, profile_key)` —
 `handle` (lowercase, unique), `display_name`, `bio`, an optional tiny
-WebP `avatar_data_url` (≤24 KB), `avatar_color`, `visibility`
+WebP `avatar_data_url` (≤24 KB), `avatar_color`, an optional
+`template_id` and `accent` (how the page is dressed: names from a fixed
+list, migration 0017; no colours, files or addresses), `visibility`
 (`public` | `code_only` | `friends_only`, default `code_only`), a
 rotatable `friend_code`, the display switches `show_now_playing`
 (**default false**), `show_top_plays`, `show_playlists`, a rolling
@@ -1630,7 +1632,8 @@ to a history), up to 25 public playlist `playlist_entry_keys`, and
 the profile's `owner_public_key` (below). Reads project the row by
 viewer: `publisher_key_id`, the raw node id, `friend_code` (except to
 the owner) and `owner_public_key` are never returned to other users,
-and a `friends_only` profile answers 404 to non-friends.
+and a `friends_only` profile answers 404 to non-friends. Whoever may see
+a profile's plays also sees the month it was made (`joined`, `2026-12`).
 
 **Presence** (`social_presence`): one row per profile, overwritten in
 place — track / artist / album titles, MusicBrainz IDs, duration,

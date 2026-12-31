@@ -731,8 +731,21 @@ export class RequestRateLimiter {
   allowFriendRequest(bucket: string, now: Date): boolean {
     return this.allow("friend-request", bucket, HOUR_MS, 20, now);
   }
+  /** One POST /v1/social/reports attempt. */
+  allowSocialReport(bucket: string, now: Date): boolean {
+    return this.allow("social-report", bucket, HOUR_MS, 10, now);
+  }
   allowSocialReclaim(bucket: string, now: Date): boolean {
     return this.allow("social-reclaim", bucket, HOUR_MS, 10, now);
+  }
+  /** One POST /v1/social/messages attempt (Social IM send). */
+  allowSocialMessageSend(bucket: string, now: Date): boolean {
+    return this.allow("social-message-send", bucket, 60_000, 30, now);
+  }
+  /** One GET /v1/social/messages poll (Social IM receive). Acks ride
+   *  the same bucket: they are the second half of the receive flow. */
+  allowSocialMessagePoll(bucket: string, now: Date): boolean {
+    return this.allow("social-message-poll", bucket, 60_000, 60, now);
   }
 }
 
@@ -1574,6 +1587,47 @@ export function decodeBase64Url(
     return null;
   }
   return bytes;
+}
+
+const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Strict standard-base64 decode, the decodeBase64Url discipline for
+ * the classic alphabet: optional padding, but the value must
+ * re-encode to itself, so Node's lenient decoder cannot smuggle
+ * malformed input through. Returns null on anything malformed.
+ */
+export function decodeBase64Strict(
+  value: unknown,
+  expectedLength?: number,
+): Buffer | null {
+  if (typeof value !== "string" || !BASE64_SHAPE.test(value)) return null;
+  const unpadded = value.replace(/=+$/, "");
+  if (unpadded.length % 4 === 1) return null;
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(unpadded, "base64");
+  } catch {
+    return null;
+  }
+  if (bytes.toString("base64").replace(/=+$/, "") !== unpadded) return null;
+  if (expectedLength !== undefined && bytes.length !== expectedLength) {
+    return null;
+  }
+  return bytes;
+}
+
+/**
+ * Decode an opaque envelope field that a client may have encoded in
+ * either base64 alphabet (the sealed box is opaque to SIN; both
+ * alphabets are "base64" for validation purposes). Strict in
+ * whichever alphabet the value arrived in.
+ */
+export function decodeBase64Either(
+  value: unknown,
+  expectedLength?: number,
+): Buffer | null {
+  return decodeBase64Strict(value, expectedLength) ?? decodeBase64Url(value, expectedLength);
 }
 
 /** SHA-256 hex of a string or byte buffer. */
@@ -2554,6 +2608,17 @@ export const MAX_FRIENDS = 250;
 export const MAX_PENDING_OUTGOING = 50;
 export const MAX_SOCIAL_PRESENCE_BODY_BYTES = 4 * 1024;
 
+/* Social IM (migration 0018): sealed boxes SIN carries but can never
+ * read. The retention numbers live here, named, in one place. */
+export const MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES = 16 * 1024;
+export const SOCIAL_MESSAGE_NONCE_BYTES = 24;
+export const SOCIAL_MESSAGE_QUEUE_CAP = 500;
+export const SOCIAL_MESSAGE_RETENTION_DAYS = 30;
+export const SOCIAL_MESSAGE_DELIVERED_GRACE_HOURS = 24;
+export const SOCIAL_MESSAGE_PAGE_SIZE = 100;
+export const MAX_SOCIAL_MESSAGE_ACK_IDS = 500;
+export const MAX_SOCIAL_MESSAGE_BODY_BYTES = 64 * 1024;
+
 export const RESERVED_HANDLES = new Set([
   "admin","administrator","soulsync","metasync","sin","ssync","support","help","official","staff","mod","moderator","system","root","api","connect","discover","social","friends","explore","about","privacy","terms",
 ]);
@@ -2561,6 +2626,125 @@ export const RESERVED_HANDLES = new Set([
 export const SOCIAL_HANDLE_PATTERN = /^[a-z0-9][a-z0-9._-]{2,23}$/;
 export const SOCIAL_VISIBILITIES = ["public", "code_only", "friends_only"] as const;
 export type SocialVisibility = (typeof SOCIAL_VISIBILITIES)[number];
+
+/**
+ * How a profile page is dressed: names only, never colours or addresses a
+ * client could be made to load. SoulSync keeps the same two lists
+ * (core/social/looks.py) and draws them. No value is the default template
+ * with its own accent.
+ */
+export const SOCIAL_TEMPLATES = ["midnight", "sunset_vinyl", "clean_light", "neon_nights", "paper", "mono"] as const;
+export const SOCIAL_ACCENTS = ["green", "purple", "blue", "cyan", "orange", "pink", "red", "yellow", "white"] as const;
+const lookIn = (list: readonly string[], raw: unknown): string | null => (typeof raw === "string" && list.includes(raw) ? raw : null);
+
+/**
+ * SIN City created avatars (migration 0019): which face a profile wears,
+ * the recipe for a created one, and the town zone its avatar stands in.
+ * SIN stores the recipe (a style name plus one part index per category),
+ * never a rendered image; every viewer's SoulSync stacks the parts
+ * locally. A style reaches profiles only once its manifest entry lands
+ * here: until then SIN refuses recipes written in it, and viewers render
+ * those profiles in the house style (design-sin-city.md §5).
+ */
+export const SOCIAL_AVATAR_KINDS = ["photo", "created"] as const;
+export const SOCIAL_AVATAR_ZONES = ["plaza", "arcade", "night_club", "lounge", "record_store", "theater"] as const;
+export const SOCIAL_AVATAR_CATEGORIES = ["head", "body", "hair", "shirt", "pants", "shoes", "glasses", "earrings", "makeup"] as const;
+export type SocialAvatarCategory = (typeof SOCIAL_AVATAR_CATEGORIES)[number];
+
+/**
+ * Shipped part counts per style, per category. Valid indexes run
+ * 0 .. count-1 in every category; index 0 in glasses, earrings and
+ * makeup is the "none" part. Launch counts are ~15 per category
+ * (design-sin-city.md §2.1) for the house style and the two launch
+ * packs; a future pack is a new entry here, nothing else.
+ */
+const AVATAR_PART_COUNTS = (n: number): Record<SocialAvatarCategory, number> => ({
+  head: n, body: n, hair: n, shirt: n, pants: n, shoes: n, glasses: n, earrings: n, makeup: n,
+});
+export const SOCIAL_AVATAR_PARTS: Record<string, Record<SocialAvatarCategory, number>> = {
+  soulsync: AVATAR_PART_COUNTS(15),
+  anime_cel: AVATAR_PART_COUNTS(15),
+  chibi: AVATAR_PART_COUNTS(15),
+};
+export const SOCIAL_AVATAR_STYLES = Object.keys(SOCIAL_AVATAR_PARTS);
+export const AVATAR_RECIPE_MAX_BYTES = 1024;
+
+export interface SocialAvatarRecipe { style: string; parts: Record<SocialAvatarCategory, number>; }
+
+/**
+ * Parse and fully check a recipe (its stored JSON text, or an object a
+ * client sent inline). Returns the recipe, or null when anything about
+ * it is off: bad JSON, unknown style, a missing or extra category, an
+ * index outside the manifest. Used on write (validateAvatarRecipe adds
+ * the reasons) and on read, where null simply means "no usable recipe"
+ * and the viewer renders the default avatar.
+ */
+export function parseSocialAvatarRecipe(raw: unknown): SocialAvatarRecipe | null {
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { return null; }
+  }
+  if (!isPlainObject(obj)) return null;
+  const keys = Object.keys(obj);
+  if (keys.length !== 2 || !keys.includes("style") || !keys.includes("parts")) return null;
+  if (typeof obj.style !== "string") return null;
+  const manifest = SOCIAL_AVATAR_PARTS[obj.style];
+  if (!manifest) return null;
+  if (!isPlainObject(obj.parts)) return null;
+  if (Object.keys(obj.parts).length !== SOCIAL_AVATAR_CATEGORIES.length) return null;
+  const parts = {} as Record<SocialAvatarCategory, number>;
+  for (const cat of SOCIAL_AVATAR_CATEGORIES) {
+    const v = (obj.parts as Record<string, unknown>)[cat];
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v >= manifest[cat]) return null;
+    parts[cat] = v;
+  }
+  return { style: obj.style, parts };
+}
+
+/**
+ * The write-side recipe check: returns the canonical stored text for a
+ * valid recipe, else null with the first fixable reason pushed. The
+ * stored form is always canonical JSON (fixed key order, no spare
+ * whitespace), so the 1 KB cap is measured on what is actually stored;
+ * an oversized incoming string is refused before it is even parsed.
+ */
+function validateAvatarRecipe(raw: unknown, errors: string[]): string | null {
+  if (typeof raw === "string" && new TextEncoder().encode(raw).byteLength > AVATAR_RECIPE_MAX_BYTES) {
+    errors.push(`avatar_recipe must be at most ${AVATAR_RECIPE_MAX_BYTES} bytes`);
+    return null;
+  }
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch { errors.push("avatar_recipe must be valid JSON"); return null; }
+  }
+  if (!isPlainObject(obj)) { errors.push("avatar_recipe must be a JSON object with style and parts"); return null; }
+  const parsed = parseSocialAvatarRecipe(obj);
+  if (!parsed) {
+    const topKeys = Object.keys(obj);
+    if (topKeys.length !== 2 || !topKeys.includes("style") || !topKeys.includes("parts")) {
+      errors.push("avatar_recipe must have exactly the fields: style, parts");
+    } else if (typeof obj.style !== "string" || !SOCIAL_AVATAR_PARTS[obj.style]) {
+      errors.push(`avatar_recipe.style must be one of: ${SOCIAL_AVATAR_STYLES.join(", ")}`);
+    } else if (!isPlainObject(obj.parts) || Object.keys(obj.parts).length !== SOCIAL_AVATAR_CATEGORIES.length
+      || !SOCIAL_AVATAR_CATEGORIES.every((c) => c in (obj.parts as Record<string, unknown>))) {
+      errors.push(`avatar_recipe.parts must name exactly the categories: ${SOCIAL_AVATAR_CATEGORIES.join(", ")}`);
+    } else {
+      const manifest = SOCIAL_AVATAR_PARTS[obj.style]!;
+      const bad = SOCIAL_AVATAR_CATEGORIES.find((c) => {
+        const v = (obj.parts as Record<string, unknown>)[c];
+        return typeof v !== "number" || !Number.isInteger(v) || (v as number) < 0 || (v as number) >= manifest[c];
+      })!;
+      errors.push(`avatar_recipe.parts.${bad} must be an integer between 0 and ${manifest[bad] - 1}`);
+    }
+    return null;
+  }
+  const stored = JSON.stringify(parsed);
+  if (new TextEncoder().encode(stored).byteLength > AVATAR_RECIPE_MAX_BYTES) {
+    errors.push(`avatar_recipe must be at most ${AVATAR_RECIPE_MAX_BYTES} bytes`);
+    return null;
+  }
+  return stored;
+}
 
 export interface SocialOwnerProof { timestamp: number; signature: string; }
 
@@ -2570,11 +2754,31 @@ export interface SocialProfilePublishInput {
   bio: string;
   avatar_data_url: string;
   avatar_color: string;
+  // undefined = the key was absent from the publish (an older SoulSync
+  // that does not know looks): an update keeps the stored look, a create
+  // takes the default. null = explicitly no look, and clears a stored one.
+  template_id: string | null | undefined;
+  accent: string | null | undefined;
   visibility: SocialVisibility;
   show_now_playing: boolean;
   show_top_plays: boolean;
   show_playlists: boolean;
   owner_public_key: string;
+  // The companion X25519 encryption key (Social IM). Same tri-state
+  // as the look fields: undefined = absent (update keeps the stored
+  // key, create stores null), null = explicitly cleared (messaging
+  // off), a string = the published key.
+  enc_public_key: string | null | undefined;
+  // SIN City avatar fields (migration 0019). Same tri-state as the
+  // look fields: undefined = absent (an update keeps the stored
+  // values, a create takes the defaults), null = explicitly cleared
+  // (photo face, no recipe, the plaza). The two face fields are
+  // independent: setting avatar_kind back to photo keeps the stored
+  // recipe, so switching back restores the created avatar exactly.
+  // avatar_recipe here is the canonical JSON text once validated.
+  avatar_kind: string | null | undefined;
+  avatar_recipe: string | null | undefined;
+  avatar_zone: string | null | undefined;
   owner_proof?: SocialOwnerProof;
   stats_snapshot: Record<string, unknown>;
   playlist_entry_keys: string[];
@@ -2656,7 +2860,7 @@ export function validateStatsSnapshot(raw: unknown, errors: string[]): Record<st
   return raw as Record<string, unknown>;
 }
 
-const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","owner_proof","stats_snapshot","playlist_entry_keys"];
+const SOCIAL_PROFILE_FIELDS = ["handle","display_name","bio","avatar_data_url","avatar_color","template_id","accent","visibility","show_now_playing","show_top_plays","show_playlists","owner_public_key","enc_public_key","avatar_kind","avatar_recipe","avatar_zone","owner_proof","stats_snapshot","playlist_entry_keys"];
 
 export function validateSocialProfilePublish(input: unknown): SocialValidationResult {
   const errors: string[] = [];
@@ -2688,6 +2892,18 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     }
   }
   if (input.avatar_color !== undefined && !isStringWithin(input.avatar_color, 32)) errors.push("avatar_color must be a string of at most 32 chars");
+  // The "must be one of: ..." wording is a cross-repo contract: SoulSync's
+  // publish fallback matches on it to retry without its look. Do not reword.
+  for (const [field, list] of [["template_id", SOCIAL_TEMPLATES], ["accent", SOCIAL_ACCENTS]] as const) {
+    if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
+  }
+  for (const [field, list] of [["avatar_kind", SOCIAL_AVATAR_KINDS], ["avatar_zone", SOCIAL_AVATAR_ZONES]] as const) {
+    if (input[field] !== undefined && input[field] !== null && lookIn(list, input[field]) === null) errors.push(`${field} must be one of: ${list.join(", ")}`);
+  }
+  let avatarRecipe: string | null | undefined;
+  if (input.avatar_recipe !== undefined) {
+    avatarRecipe = input.avatar_recipe === null ? null : validateAvatarRecipe(input.avatar_recipe, errors);
+  }
   let visibility: SocialVisibility = "code_only";
   if (input.visibility !== undefined) {
     if (!(SOCIAL_VISIBILITIES as readonly string[]).includes(input.visibility as string)) errors.push("visibility must be one of: public, code_only, friends_only");
@@ -2697,6 +2913,10 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     if (input[f] !== undefined && !isBool(input[f])) errors.push(`${f} must be a boolean`);
   }
   if (typeof input.owner_public_key !== "string" || !decodeBase64Url(input.owner_public_key, 32)) errors.push("owner_public_key must be a base64url 32-byte Ed25519 public key");
+  if (input.enc_public_key !== undefined && input.enc_public_key !== null
+    && (typeof input.enc_public_key !== "string" || !decodeBase64Url(input.enc_public_key, 32))) {
+    errors.push("enc_public_key must be a base64url 32-byte X25519 public key");
+  }
   let ownerProof: SocialOwnerProof | undefined;
   if (input.owner_proof !== undefined) {
     if (!isPlainObject(input.owner_proof)) errors.push("owner_proof must be an object");
@@ -2726,11 +2946,17 @@ export function validateSocialProfilePublish(input: unknown): SocialValidationRe
     bio: (input.bio as string | undefined) ?? "",
     avatar_data_url: avatar,
     avatar_color: (input.avatar_color as string | undefined) ?? "",
+    template_id: input.template_id === undefined ? undefined : lookIn(SOCIAL_TEMPLATES, input.template_id),
+    accent: input.accent === undefined ? undefined : lookIn(SOCIAL_ACCENTS, input.accent),
     visibility,
     show_now_playing: (input.show_now_playing as boolean | undefined) ?? false,
     show_top_plays: (input.show_top_plays as boolean | undefined) ?? true,
     show_playlists: (input.show_playlists as boolean | undefined) ?? true,
     owner_public_key: input.owner_public_key as string,
+    enc_public_key: input.enc_public_key === undefined ? undefined : (input.enc_public_key as string | null),
+    avatar_kind: input.avatar_kind === undefined ? undefined : lookIn(SOCIAL_AVATAR_KINDS, input.avatar_kind),
+    avatar_recipe: avatarRecipe,
+    avatar_zone: input.avatar_zone === undefined ? undefined : lookIn(SOCIAL_AVATAR_ZONES, input.avatar_zone),
     ...(ownerProof ? { owner_proof: ownerProof } : {}),
     stats_snapshot: stats,
     playlist_entry_keys: playlistKeys,
@@ -2771,6 +2997,83 @@ export function validateSocialPresence(input: unknown): SocialPresenceValidation
   }};
 }
 
+/* ------------------------------------------------------------------ */
+/* Reports (migration 0020)                                            */
+/* ------------------------------------------------------------------ */
+
+export const SOCIAL_REPORT_KINDS = ["profile", "playlist", "messages"] as const;
+export const SOCIAL_REPORT_REASONS = ["spam", "harassment", "hate", "sexual", "violence", "child_safety", "impersonation", "copyright", "other"] as const;
+export type SocialReportKind = (typeof SOCIAL_REPORT_KINDS)[number];
+/** Ten messages of 4,000 characters, four bytes each at worst. */
+export const MAX_SOCIAL_REPORT_BODY_BYTES = 192 * 1024;
+export const MAX_SOCIAL_REPORT_NOTE_CHARS = 500;
+export const MAX_SOCIAL_REPORT_MESSAGES = 10;
+export const MAX_SOCIAL_REPORT_MESSAGE_CHARS = 4000;
+/** A closed report, and the messages in it, are deleted after this. */
+export const SOCIAL_REPORT_KEEP_DAYS = 90;
+
+export interface SocialReportInput {
+  kind: SocialReportKind;
+  reason: string;
+  note: string;
+  /** the reporter's own profile here. A playlist can be reported without one */
+  profile_key: string | null;
+  handle: string | null;
+  playlist_id: string | null;
+  messages: { mine: boolean; text: string; sent_at: string }[];
+}
+
+/** People write in lines; everything else a string may not hold stays out. */
+function isWrittenText(value: unknown, maxChars: number): value is string {
+  return typeof value === "string" && value.length <= maxChars && !hasUnsafeStringChars(value.replace(/[\r\n\t]/g, " "));
+}
+
+export function validateSocialReport(input: unknown): { ok: true; value: SocialReportInput } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  const allowed = ["kind", "reason", "note", "profile_key", "handle", "playlist_id", "messages"];
+  for (const k of Object.keys(input)) if (!allowed.includes(k)) errors.push(`unknown field: ${k}`);
+  const kind = input.kind as SocialReportKind;
+  if (!SOCIAL_REPORT_KINDS.includes(kind)) errors.push(`kind must be one of: ${SOCIAL_REPORT_KINDS.join(", ")}`);
+  if (!(SOCIAL_REPORT_REASONS as readonly unknown[]).includes(input.reason)) errors.push(`reason must be one of: ${SOCIAL_REPORT_REASONS.join(", ")}`);
+  if (input.note !== undefined && !isWrittenText(input.note, MAX_SOCIAL_REPORT_NOTE_CHARS)) errors.push(`note must be text of at most ${MAX_SOCIAL_REPORT_NOTE_CHARS} chars`);
+  if (input.profile_key !== undefined && !isNonBlankString(input.profile_key, 128)) errors.push("profile_key must be a non-empty string of at most 128 chars");
+  if (kind === "playlist") {
+    if (!isNonBlankString(input.playlist_id, 128)) errors.push("playlist_id is required");
+  } else if (!isNonBlankString(input.handle, 64)) errors.push("handle is required");
+  const messages: SocialReportInput["messages"] = [];
+  if (input.messages !== undefined) {
+    if (kind !== "messages") errors.push("messages belong to a report about messages");
+    else if (!Array.isArray(input.messages) || input.messages.length > MAX_SOCIAL_REPORT_MESSAGES) errors.push(`messages must be a list of at most ${MAX_SOCIAL_REPORT_MESSAGES}`);
+    else for (const m of input.messages) {
+      if (!isPlainObject(m) || !isBool(m.mine) || !isWrittenText(m.text, MAX_SOCIAL_REPORT_MESSAGE_CHARS) || typeof m.sent_at !== "string" || Number.isNaN(Date.parse(m.sent_at))) {
+        errors.push("a message needs mine, text and sent_at");
+        break;
+      }
+      messages.push({ mine: m.mine, text: m.text, sent_at: new Date(m.sent_at).toISOString() });
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    kind,
+    reason: input.reason as string,
+    note: ((input.note as string | undefined) ?? "").trim(),
+    profile_key: (input.profile_key as string | undefined) ?? null,
+    handle: kind === "playlist" ? null : (input.handle as string).trim().toLowerCase(),
+    playlist_id: kind === "playlist" ? (input.playlist_id as string).trim() : null,
+    messages,
+  }};
+}
+
+/** What a removed profile or playlist is known by, whatever it is called
+ *  now. The portal's admin page writes the same keys. */
+export function profileTakedownKey(ownerPublicKey: string): string {
+  return `profile:${ownerPublicKey}`;
+}
+export function playlistTakedownKey(publisherKeyId: string, entryKey: string): string {
+  return `playlist:${publisherKeyId}:${entryKey}`;
+}
+
 export function validateSocialBaselines(input: unknown): { ok: true; value: { week: string; genre_shares: Record<string, number>; obscurity_bands: Record<string, number> } } | { ok: false; errors: string[] } {
   const errors: string[] = [];
   if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
@@ -2791,6 +3094,83 @@ export function validateSocialBaselines(input: unknown): { ok: true; value: { we
   return { ok: true, value: { week: input.week as string, genre_shares: input.genre_shares as Record<string, number>, obscurity_bands: input.obscurity_bands as Record<string, number> } };
 }
 
+/* Social IM envelopes (migration 0018). SIN validates shape only —
+ * the box is sealed, so content rules (the 4,000-char plaintext cap)
+ * are the client's; the wire bounds live here because SIN can enforce
+ * them without seeing plaintext. */
+
+export interface SocialMessageSendInput {
+  profile_key: string;
+  recipient_profile_id: string;
+  id: string;
+  ciphertext: string;
+  nonce: string;
+  /** Decoded ciphertext length, stored so limits never decode. */
+  size_bytes: number;
+  timestamp: number;
+  nonce_token: string;
+}
+export type SocialMessageSendValidationResult =
+  | { ok: true; value: SocialMessageSendInput }
+  | { ok: false; errors: string[] };
+
+const SOCIAL_MESSAGE_UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SOCIAL_PROFILE_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function validateSocialMessageSend(input: unknown): SocialMessageSendValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  const allowed = ["profile_key","recipient_profile_id","id","ciphertext","nonce","timestamp","nonce_token"];
+  for (const k of Object.keys(input)) if (!allowed.includes(k)) errors.push(`unknown field: ${k}`);
+  if (typeof input.profile_key !== "string" || !SOCIAL_PROFILE_KEY_PATTERN.test(input.profile_key)) errors.push("profile_key must be a string matching the profile key pattern");
+  if (typeof input.recipient_profile_id !== "string" || input.recipient_profile_id.length === 0 || input.recipient_profile_id.length > 128) errors.push("recipient_profile_id must be a non-empty string of at most 128 chars");
+  if (typeof input.id !== "string" || !SOCIAL_MESSAGE_UUID_PATTERN.test(input.id)) errors.push("id must be a UUID");
+  const cipher = decodeBase64Either(input.ciphertext);
+  if (!cipher) errors.push("ciphertext must be valid base64");
+  else if (cipher.length === 0 || cipher.length > MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES) errors.push(`ciphertext must decode to between 1 and ${MAX_SOCIAL_MESSAGE_CIPHERTEXT_BYTES} bytes`);
+  const nonce = decodeBase64Either(input.nonce, SOCIAL_MESSAGE_NONCE_BYTES);
+  if (!nonce) errors.push(`nonce must be base64 decoding to exactly ${SOCIAL_MESSAGE_NONCE_BYTES} bytes`);
+  if (typeof input.timestamp !== "number" || !Number.isSafeInteger(input.timestamp)) errors.push("timestamp must be an integer (unix seconds)");
+  if (typeof input.nonce_token !== "string" || input.nonce_token.length < 8 || input.nonce_token.length > 128) errors.push("nonce_token must be a string of 8 to 128 chars");
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: {
+    profile_key: input.profile_key as string,
+    recipient_profile_id: input.recipient_profile_id as string,
+    id: (input.id as string).toLowerCase(),
+    ciphertext: input.ciphertext as string,
+    nonce: input.nonce as string,
+    size_bytes: cipher!.length,
+    timestamp: input.timestamp as number,
+    nonce_token: input.nonce_token as string,
+  }};
+}
+
+export interface SocialMessageAckInput {
+  profile_key: string;
+  ids: string[];
+}
+export type SocialMessageAckValidationResult =
+  | { ok: true; value: SocialMessageAckInput }
+  | { ok: false; errors: string[] };
+
+export function validateSocialMessageAck(input: unknown): SocialMessageAckValidationResult {
+  const errors: string[] = [];
+  if (!isPlainObject(input)) return { ok: false, errors: ["payload must be a JSON object"] };
+  for (const k of Object.keys(input)) if (!["profile_key","ids"].includes(k)) errors.push(`unknown field: ${k}`);
+  if (typeof input.profile_key !== "string" || !SOCIAL_PROFILE_KEY_PATTERN.test(input.profile_key)) errors.push("profile_key must be a string matching the profile key pattern");
+  let ids: string[] = [];
+  if (!Array.isArray(input.ids)) errors.push("ids must be an array");
+  else if (input.ids.length > MAX_SOCIAL_MESSAGE_ACK_IDS) errors.push(`ids exceeds max of ${MAX_SOCIAL_MESSAGE_ACK_IDS}`);
+  else {
+    for (const [i, id] of input.ids.entries()) {
+      if (typeof id !== "string" || !SOCIAL_MESSAGE_UUID_PATTERN.test(id)) errors.push(`ids[${i}] must be a UUID`);
+      else ids.push(id.toLowerCase());
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { profile_key: input.profile_key as string, ids } };
+}
+
 export function socialSearchText(handle: string, displayName: string): string {
   return `${handle} ${displayName}`.toLowerCase();
 }
@@ -2800,9 +3180,10 @@ export function socialSearchText(handle: string, displayName: string): string {
 export interface SocialProfileRowLike {
   id: string; publisherKeyId: string; publisherNodeId: string; profileKey: string;
   handle: string; displayName: string; bio: string; avatarDataUrl: string; avatarColor: string;
+  templateId: string | null; accent: string | null;
   visibility: string; friendCode: string;
   showNowPlaying: boolean; showTopPlays: boolean; showPlaylists: boolean;
-  ownerPublicKey: string; statsSnapshot: unknown; playlistEntryKeys: string[];
+  ownerPublicKey: string; encPublicKey: string | null; avatarKind: string | null; avatarRecipe: string | null; avatarZone: string | null; statsSnapshot: unknown; playlistEntryKeys: string[];
   createdAt: Date; updatedAt: Date;
 }
 export interface SocialPresenceRowLike {
@@ -2821,6 +3202,19 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
   const base: Record<string, unknown> = {
     id: row.id, handle: row.handle, display_name: row.displayName, bio: row.bio,
     avatar_data_url: row.avatarDataUrl, avatar_color: row.avatarColor,
+    // checked again on the way out: a name this version doesn't know is the default
+    template_id: lookIn(SOCIAL_TEMPLATES, row.templateId) ?? SOCIAL_TEMPLATES[0], accent: lookIn(SOCIAL_ACCENTS, row.accent),
+    // public data by design (it exists to be fetched so friends can
+    // seal messages to it); null means messaging is not enabled
+    enc_public_key: row.encPublicKey ?? null,
+    // migration 0019, checked again on the way out like the look: an
+    // unknown kind is the photo face, a stored recipe that no longer
+    // validates (foreign client, changed manifest) is no recipe and
+    // the viewer renders the default avatar, an unknown zone is the
+    // plaza. A bad stored value can never break a profile view.
+    avatar_kind: lookIn(SOCIAL_AVATAR_KINDS, row.avatarKind) ?? "photo",
+    avatar_recipe: parseSocialAvatarRecipe(row.avatarRecipe),
+    avatar_zone: lookIn(SOCIAL_AVATAR_ZONES, row.avatarZone) ?? "plaza",
     visibility: row.visibility, node_fingerprint: nodeFingerprint,
   };
   if (viewer.isOwner) {
@@ -2849,6 +3243,8 @@ export function projectSocialProfile(row: SocialProfileRowLike, viewer: SocialVi
   const p = freshPresence(row, viewer);
   if (p) out.presence = p;
   if (row.showPlaylists) out.playlists = viewer.playlists ?? [];
+  // the month is enough for "here since"
+  out.joined = row.createdAt.toISOString().slice(0, 7);
   out.updated_at = row.updatedAt.toISOString();
   return out;
 }

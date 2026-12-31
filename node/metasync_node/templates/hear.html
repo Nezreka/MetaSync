@@ -8,7 +8,8 @@
   <p class="page-sub">SoulSync computes a small fingerprint (a list of landmark hashes, never audio)
   for every track in your library and stores it here, so this node can identify songs and answer
   other nodes' identification asks. The data is derived from your files and can be recomputed,
-  but moving it is instant — changing the folder below moves the existing store and keeps serving.</p>
+  but there's no need to when it moves: changing the folder below takes the existing store along
+  and keeps serving. With a big library, a folder on an SSD answers faster.</p>
 </div>
 
 <section class="card">
@@ -16,11 +17,13 @@
     <p class="eyebrow">Storage</p>
     <h2>Where fingerprints live</h2>
   </div>
+  {% if hear.error %}<div class="notice">{{ hear.error }}</div>{% endif %}
   <dl>
     <dt>Data folder</dt><dd><code>{{ hear.data_dir }}</code></dd>
-    <dt>Tracks fingerprinted</dt><dd>{{ hear.tracks }}</dd>
-    <dt>Landmarks stored</dt><dd>{{ hear.landmarks }}</dd>
-    <dt>Storage used</dt><dd>{{ hear.bytes_used }} bytes</dd>
+    <dt>Tracks fingerprinted</dt><dd id="hear-tracks">{{ hear.tracks }}</dd>
+    <dt>Landmarks stored</dt><dd id="hear-landmarks">{{ hear.landmarks }}</dd>
+    <dt>Storage used</dt><dd id="hear-bytes">{{ hear.bytes_used }} bytes</dd>
+    <dt>Ingests in the last minute</dt><dd id="hear-pace">{{ hear.ingests_last_minute }}</dd>
     <dt>Answering identification asks</dt><dd>{{ "On" if hear.answering_enabled else "Off" }}</dd>
   </dl>
   <form method="post" class="form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -37,6 +40,40 @@
 
 <section class="card">
   <div class="card-head">
+    <p class="eyebrow">Activity</p>
+    <h2>Live activity</h2>
+  </div>
+  <p class="muted">What this node has been doing lately, newest first: fingerprints arriving from
+  SoulSync, identifications answered here, and network asks answered for other nodes. This list
+  lives in memory only, so it starts empty whenever the node restarts.</p>
+  <ul class="error-list" id="hear-feed">
+    {% for e in hear.events %}
+    <li>
+      {% if e.kind == "ingest" %}
+      <span>Fingerprinted <strong>{{ e.get("title") or "Untitled" }}</strong>{% if e.get("artist") %} — {{ e.artist }}{% endif %}</span>
+      <span class="muted">{{ e.get("bytes") }} bytes · {{ e.get("landmarks") }} landmarks</span>
+      {% elif e.kind == "remove" %}
+      <span>Removed {% if e.get("title") %}<strong>{{ e.title }}</strong>{% if e.get("artist") %} — {{ e.artist }}{% endif %}{% else %}a fingerprint{% endif %}</span>
+      {% elif e.kind == "identify" and e.get("result") == "hit" %}
+      <span>Identified <strong>{{ e.get("title") or "Untitled" }}</strong>{% if e.get("artist") %} — {{ e.artist }}{% endif %}</span>
+      <span class="muted">{{ "local match" if e.get("source") == "local" else "network match" }}</span>
+      {% elif e.kind == "identify" %}
+      <span>Identify ask — no match</span>
+      {% elif e.kind == "relay" and e.get("result") == "hit" %}
+      <span>Answered a network ask — <strong>{{ e.get("title") or "Untitled" }}</strong>{% if e.get("artist") %} — {{ e.artist }}{% endif %}</span>
+      {% elif e.kind == "relay" %}
+      <span>Network ask — no match</span>
+      {% endif %}
+      <span class="muted when"></span>
+    </li>
+    {% else %}
+    <li class="muted">nothing yet — fingerprints will appear here as SoulSync sends them</li>
+    {% endfor %}
+  </ul>
+</section>
+
+<section class="card">
+  <div class="card-head">
     <p class="eyebrow">Answering</p>
     <h2>Answer other nodes' asks</h2>
   </div>
@@ -49,4 +86,104 @@
     </div>
   </form>
 </section>
+<script>
+(() => {
+  const feed = document.getElementById("hear-feed");
+  if (!feed) return;
+  const tracksEl = document.getElementById("hear-tracks");
+  const landmarksEl = document.getElementById("hear-landmarks");
+  const bytesEl = document.getElementById("hear-bytes");
+  const paceEl = document.getElementById("hear-pace");
+
+  function humanBytes(n) {
+    if (n == null) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let v = Number(n);
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? String(Math.round(v)) : v.toFixed(1)) + " " + units[i];
+  }
+
+  function whenText(ts) {
+    try { return new Date(ts * 1000).toLocaleTimeString(); } catch (_) { return ""; }
+  }
+
+  function nameOf(e) {
+    return (e.title || "Untitled") + (e.artist ? " — " + e.artist : "");
+  }
+
+  // {main, meta} for one event, mirroring the server-rendered lines above.
+  function lineOf(e) {
+    if (e.kind === "ingest") {
+      return {main: "Fingerprinted " + nameOf(e),
+              meta: humanBytes(e.bytes) + " · " + Number(e.landmarks || 0).toLocaleString() + " landmarks"};
+    }
+    if (e.kind === "remove") {
+      return {main: e.title ? "Removed " + nameOf(e) : "Removed a fingerprint", meta: ""};
+    }
+    if (e.kind === "identify") {
+      if (e.result === "hit") {
+        return {main: "Identified " + nameOf(e),
+                meta: e.source === "local" ? "local match" : "network match"};
+      }
+      return {main: "Identify ask — no match", meta: ""};
+    }
+    if (e.kind === "relay") {
+      if (e.result === "hit") return {main: "Answered a network ask — " + nameOf(e), meta: ""};
+      return {main: "Network ask — no match", meta: ""};
+    }
+    return {main: "", meta: ""};
+  }
+
+  function render(data) {
+    if (tracksEl && data.tracks != null) tracksEl.textContent = Number(data.tracks).toLocaleString();
+    if (landmarksEl && data.landmarks != null) landmarksEl.textContent = Number(data.landmarks).toLocaleString();
+    if (bytesEl && data.bytes_used != null) bytesEl.textContent = humanBytes(data.bytes_used);
+    if (paceEl && data.ingests_last_minute != null) paceEl.textContent = String(data.ingests_last_minute);
+    feed.replaceChildren();
+    const events = data.events || [];
+    if (!events.length) {
+      const li = document.createElement("li");
+      li.className = "muted";
+      li.textContent = "nothing yet — fingerprints will appear here as SoulSync sends them";
+      feed.appendChild(li);
+      return;
+    }
+    for (const e of events) {
+      const line = lineOf(e);
+      if (!line.main) continue;
+      const li = document.createElement("li");
+      const main = document.createElement("span");
+      main.textContent = line.main;
+      li.appendChild(main);
+      if (line.meta) {
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        meta.textContent = line.meta;
+        li.appendChild(meta);
+      }
+      const when = document.createElement("span");
+      when.className = "muted when";
+      when.textContent = whenText(e.at);
+      li.appendChild(when);
+      feed.appendChild(li);
+    }
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch("{{ url_for('hear_activity') }}", {
+        headers: {"Accept": "application/json"},
+      });
+      if (!response.ok) return;
+      render(await response.json());
+    } catch (_) {
+      // Transient poll failure; the next tick retries.
+    }
+  }
+
+  window.setInterval(poll, 2000);
+  poll();
+})();
+</script>
 {% endblock %}

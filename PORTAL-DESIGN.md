@@ -957,6 +957,10 @@ enforcement, so it's checkable in code review, not just intended.
   data does not exist anywhere in attributable form. Raw reports are
   additionally deleted 24h after receipt (existing backend behaviour),
   and anything below k = 15 distinct tokens never publishes at all.
+  The one exception are **reports** (`social_reports`): somebody asked
+  the operator to look at a public profile, a published playlist or
+  messages they picked themselves, so the admin page shows that, and
+  the account and key it came from. Nothing of it is a signal.
 - **P6 — The key is not an identity for the node.** A user's node key
   (`node_key` file) and portal key are independent secrets: the portal
   key can be revoked/rolled from the dashboard without the node

@@ -184,6 +184,20 @@ any social graph.
   snapshot against those baselines locally (genre lift, obscurity
   percentile) — the comparison happens on your machine, not the
   server's.
+- **Messages are sealed.** Friends can write to each other. SoulSync
+  seals a message on your server and only your friend's server can
+  open it. The pool keeps the sealed box until it's picked up, at most
+  30 days, and a delivered one for 24 hours. It sees who writes to
+  whom, when, and roughly how long it is, never what it says.
+- **Blocking and reporting.** You can block anybody by their handle:
+  they can't see your profile, ask to be friends or write to you. A
+  profile, a published playlist or a conversation can be reported to
+  whoever runs the pool. A report about messages holds the ones you
+  picked and no others, because nobody but the two of you can open
+  them. The operator sees open reports on the portal's admin page,
+  with the account the reported profile or playlist belongs to, and can
+  dismiss them or take the profile or playlist down. Closed reports
+  are deleted after 90 days.
 
 Deleting your profile deletes it: presence and friendships cascade
 away with it, and your old handle is held for 90 days so nobody else

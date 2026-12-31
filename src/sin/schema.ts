@@ -341,12 +341,28 @@ export const socialProfiles = pgTable(
     bio: text("bio").notNull().default(""),
     avatarDataUrl: text("avatar_data_url").notNull().default(""),
     avatarColor: text("avatar_color").notNull().default(""),
+    // migration 0017. null: the default template, its own accent
+    templateId: text("template_id"),
+    accent: text("accent"),
     visibility: text("visibility").notNull().default("code_only"),
     friendCode: text("friend_code").notNull(),
     showNowPlaying: boolean("show_now_playing").notNull().default(false),
     showTopPlays: boolean("show_top_plays").notNull().default(true),
     showPlaylists: boolean("show_playlists").notNull().default(true),
     ownerPublicKey: text("owner_public_key").notNull(),
+    // migration 0018. The companion X25519 encryption key for Social
+    // IM (the Ed25519 owner key signs; it cannot encrypt). null: the
+    // profile has not enabled messaging. Public data — it exists to
+    // be fetched, the opposite of the owner key.
+    encPublicKey: text("enc_public_key"),
+    // migration 0019. SIN City created avatars: which face the profile
+    // wears ("created"; null = the photo face), the recipe for it (JSON
+    // text: a style name plus one part index per category; null = no
+    // created avatar), and the town zone the avatar stands in (null =
+    // the plaza). Names and ranges are checked in logic.ts.
+    avatarKind: text("avatar_kind"),
+    avatarRecipe: text("avatar_recipe"),
+    avatarZone: text("avatar_zone"),
     statsSnapshot: jsonb("stats_snapshot").notNull().default({}),
     playlistEntryKeys: jsonb("playlist_entry_keys").$type<string[]>().notNull().default([]),
     searchText: text("search_text").notNull(),
@@ -405,6 +421,33 @@ export const socialBaselines = pgTable("social_baselines", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
 });
 
+/**
+ * Sealed-box queue for Social IM (migration 0018). SIN carries these
+ * boxes but can never read them: ciphertext and routing fields only,
+ * never plaintext. A row is in flight only — delivery + grace, the
+ * 30-day expiry, or a friendship purge removes it. Both profile
+ * references cascade, so a deleted profile's queued boxes go with it.
+ */
+export const socialMessages = pgTable(
+  "social_messages",
+  {
+    /** Client-generated UUID; also the send idempotency key. */
+    id: uuid("id").primaryKey(),
+    senderProfileId: text("sender_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    recipientProfileId: text("recipient_profile_id").notNull().references(() => socialProfiles.id, { onDelete: "cascade" }),
+    ciphertext: text("ciphertext").notNull(),
+    nonce: text("nonce").notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [
+    index("social_messages_recipient_idx").on(t.recipientProfileId, t.createdAt),
+    index("social_messages_expiry_idx").on(t.expiresAt),
+  ],
+);
+
 /** Reclaim replay nonces (migration 0016). Named social_request_nonces
  *  because sin_request_nonces already exists (migration 0004) with the
  *  node-signature shape. Columns exactly as specified for reclaim:
@@ -432,4 +475,44 @@ export const mbResolutions = pgTable("mb_resolutions", {
   resolvedAt: timestamp("resolved_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
+});
+
+/**
+ * Social safety (migration 0020). What people report: the operator reads
+ * these on the portal's admin page. `messages` holds only what the
+ * reporter ticked; SIN cannot read a message by itself. No references: a
+ * report outlives the profile it is about and the one who wrote it.
+ */
+export const socialReports = pgTable(
+  "social_reports",
+  {
+    id: text("id").primaryKey(),
+    kind: text("kind").notNull(),
+    reason: text("reason").notNull(),
+    note: text("note").notNull().default(""),
+    targetId: text("target_id").notNull(),
+    targetPublisherKeyId: text("target_publisher_key_id").notNull(),
+    snapshot: jsonb("snapshot").$type<Record<string, unknown>>().notNull().default({}),
+    messages: jsonb("messages").$type<{ mine: boolean; text: string; sent_at: string }[]>().notNull().default([]),
+    reporterPublisherKeyId: text("reporter_publisher_key_id").notNull(),
+    reporterHandle: text("reporter_handle").notNull().default(""),
+    status: text("status").notNull().default("open"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex("social_reports_open_uq")
+      .on(t.reporterPublisherKeyId, t.kind, t.targetId)
+      .where(sql`${t.status} = 'open'`),
+    index("social_reports_status_idx").on(t.status, t.createdAt.desc()),
+  ],
+);
+
+/** What the operator removed (migration 0020): it can't be published
+ *  again, and SoulSync publishes by itself every day. */
+export const socialTakedowns = pgTable("social_takedowns", {
+  key: text("key").primaryKey(),
+  kind: text("kind").notNull(),
+  label: text("label").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
