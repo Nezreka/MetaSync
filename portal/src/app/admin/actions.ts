@@ -2,6 +2,7 @@
 
 import { prisma } from '@/lib/prisma'
 import { requireAdmin } from '@/lib/admin'
+import { allowAgain, dismissReports, removeReported } from '@/lib/reports'
 import { revalidatePath } from 'next/cache'
 
 /**
@@ -34,5 +35,26 @@ export async function adminUnbindNodeAction(keyId: string): Promise<void> {
     where: { id: keyId, boundNodePublicKey: { not: null } },
     data: unbindUpdate(),
   })
+  revalidatePath('/admin')
+}
+
+/** Take a reported profile or playlist down, and keep it down. */
+export async function adminRemoveReportedAction(reportId: string): Promise<void> {
+  await requireAdmin()
+  await prisma.$transaction((tx) => removeReported(tx, String(reportId)))
+  revalidatePath('/admin')
+}
+
+/** Nothing wrong with it: close the reports that were on the page. */
+export async function adminDismissReportsAction(reportIds: string[]): Promise<void> {
+  await requireAdmin()
+  await dismissReports(prisma, reportIds.map(String))
+  revalidatePath('/admin')
+}
+
+/** A removed profile or playlist may be published again. */
+export async function adminAllowAgainAction(key: string): Promise<void> {
+  await requireAdmin()
+  await allowAgain(prisma, String(key))
   revalidatePath('/admin')
 }

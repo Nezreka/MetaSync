@@ -35,7 +35,8 @@ MACHINE_POST_PATHS = frozenset({
     "/local/social/profile", "/local/social/profile/reclaim",
     "/local/social/profile/rotate-code", "/local/social/presence",
     "/local/social/friends/request", "/local/social/friends/respond",
-    "/local/social/friends/remove",
+    "/local/social/friends/remove", "/local/social/friends/block",
+    "/local/social/reports",
     "/local/social/messages", "/local/social/messages/ack",
 })
 
@@ -546,6 +547,23 @@ def create_app(service: NodeService) -> Flask:
             str(body.get("profile_key") or ""),
             str(body.get("friendship_id") or ""),
         )
+        return payload, status
+
+    @app.post("/local/social/friends/block")
+    @local_key_required
+    def local_social_friends_block():
+        body = _json_body()
+        payload, status = service.local_social_block(
+            str(body.get("profile_key") or ""),
+            str(body.get("target_handle") or ""),
+        )
+        return payload, status
+
+    @app.post("/local/social/reports")
+    @local_key_required
+    def local_social_reports():
+        # SoulSync's report is forwarded untouched, like a sealed box
+        payload, status = service.local_social_report(_json_body())
         return payload, status
 
     @app.post("/local/social/messages")

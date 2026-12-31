@@ -37,6 +37,11 @@
  *                               own entry; 404 when it is not theirs
  *   GET  /v1/catalog/search     catalog:read — search/browse the public
  *                               catalog (any authenticated kind)
+ *   POST /v1/social/friends/block
+ *                               social:write — block a person by handle,
+ *                               friend or not
+ *   POST /v1/social/reports     social:write — report a profile, a
+ *                               playlist or messages to the operator
  *   GET  /v1/admin/status       X-SIN-Key: admin key ONLY — report counts
  *                               and chart keys for the daily compose job
  *
@@ -107,6 +112,11 @@ import {
   validateSocialBaselines,
   validateSocialMessageSend,
   validateSocialMessageAck,
+  validateSocialReport,
+  profileTakedownKey,
+  playlistTakedownKey,
+  MAX_SOCIAL_REPORT_BODY_BYTES,
+  SOCIAL_REPORT_KEEP_DAYS,
   projectSocialProfile,
   socialSearchText,
   ed25519PublicKeyObject,
@@ -158,7 +168,9 @@ import {
   socialMessages,
   socialPresence,
   socialProfiles,
+  socialReports,
   socialRequestNonces,
+  socialTakedowns,
 } from "./schema.ts";
 import {
   buildEditions,
@@ -2419,6 +2431,7 @@ export async function publishCatalogEntry(
 }
 
 export type CatalogPublishOutcome =
+  | { removed: true; capped?: undefined }
   | { capped: true; published: number }
   | { capped: false; entry: CatalogPublicEntry; created: boolean };
 
@@ -2446,6 +2459,9 @@ export async function publishCatalogEntryWithinCap(
       sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`,
     );
     const txDb = tx as unknown as SinDb;
+    // the operator took it down: it can't come back under the same key.
+    // Asked under the lock, which the portal takes too when it removes one
+    if (await takenDown(txDb, playlistTakedownKey(publisher.publisherKeyId, input.entry_key))) return { removed: true };
     const cap = await catalogPublishCapState(
       txDb,
       publisher.publisherKeyId,
@@ -2633,6 +2649,7 @@ app.put("/v1/catalog/playlists/:entryKey", async (c) => {
     publisher,
     validation.value,
   );
+  if ("removed" in outcome) return c.json({ error: "playlist_removed" }, 403);
   if (outcome.capped) {
     return c.json(
       {
@@ -2715,6 +2732,11 @@ app.get("/v1/catalog/search", async (c) => {
 
 type SocialProfileDbRow = typeof socialProfiles.$inferSelect;
 type SocialFriendshipDbRow = typeof socialFriendships.$inferSelect;
+
+async function takenDown(db: SinDb, key: string): Promise<boolean> {
+  const rows = await db.select().from(socialTakedowns).where(eq(socialTakedowns.key, key)).limit(1);
+  return rows.length > 0;
+}
 
 function socialPublisher(auth: KeyAuth): CatalogPublisher | null {
   return catalogPublisher(auth);
@@ -2852,6 +2874,9 @@ app.put("/v1/social/profiles/:profileKey", async (c) => {
     outcome = await found.db.transaction(async (tx) => {
     const txDb = tx as unknown as SinDb;
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${publisher.publisherKeyId}))`);
+    // the operator took this profile down. SoulSync publishes by itself
+    // every day, so it is told here each time
+    if (await takenDown(txDb, profileTakedownKey(input.owner_public_key))) return { kind: "error", status: 403, body: { error: "profile_removed" } };
     const existing = await findProfileByPublisherKey(txDb, publisher.publisherKeyId, profileKey);
     if (existing) {
       if (existing.ownerPublicKey !== input.owner_public_key) return { kind: "error", status: 409, body: { error: "owner_key_mismatch" } };
@@ -3130,6 +3155,11 @@ app.get("/v1/social/profiles/by-handle/:handle", async (c) => {
   const publisher = socialPublisher(auth);
   if (asKey && publisher) viewerProfile = await findProfileByPublisherKey(found.db, publisher.publisherKeyId, asKey);
   const isOwner = !!viewerProfile && viewerProfile.id === target.id;
+  // somebody this profile blocked finds nobody here
+  if (viewerProfile && !isOwner) {
+    const tie = await findFriendshipByPair(found.db, viewerProfile.id, target.id);
+    if (tie?.status === "blocked" && tie.blockedById === target.id) return c.json({ error: "not_found" }, 404);
+  }
   const isFriend = viewerProfile && !isOwner ? await areFriends(found.db, viewerProfile.id, target.id) : false;
   const view = await projected(found.db, target, { isOwner, isFriend: !!isFriend });
   if (!view) return c.json({ error: "not_found" }, 404);
@@ -3310,6 +3340,115 @@ app.post("/v1/social/friends/respond", async (c) => {
   return c.json({ ok: true, status: "accepted" });
 });
 
+/**
+ * Block a person by handle, whether or not there was ever a request
+ * between the two (`respond` can only block along an existing one). The
+ * blocked one can't ask, write, or open the blocker's page anymore.
+ * DELETE /v1/social/friends/:friendshipId by the blocker lifts it.
+ */
+app.post("/v1/social/friends/block", async (c) => {
+  const gate = await socialAuth(c, "social:write");
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = socialPublisher(auth);
+  if (!publisher) return c.json({ error: "shared_key_cannot_publish" }, 403);
+  if (!rateLimiter.allowSocialWrite(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  const bodyText = gate.tokenBodyText ?? (await c.req.text());
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return c.json({ error: "invalid_json" }, 400); }
+  if (!isPlainObjectForSocial(parsed)) return c.json({ error: "invalid_block" }, 400);
+  const body = parsed as Record<string, unknown>;
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const mine = typeof body.profile_key === "string" ? await findProfileByPublisherKey(found.db, publisher.publisherKeyId, body.profile_key) : null;
+  if (!mine) return c.json({ error: "not_found" }, 404);
+  const target = typeof body.target_handle === "string" ? await findProfileByHandle(found.db, body.target_handle.trim().toLowerCase()) : null;
+  if (!target) return c.json({ error: "not_found" }, 404);
+  if (target.id === mine.id) return c.json({ error: "cannot_block_self" }, 400);
+  const [low, high] = mine.id < target.id ? [mine.id, target.id] : [target.id, mine.id];
+  const now = new Date();
+  // twice at most: a request that arrives between the look and the insert
+  // makes the pair's one row, and that row is then blocked instead
+  for (let attempt = 0; ; attempt++) {
+    const f = await findFriendshipByPair(found.db, mine.id, target.id);
+    if (f) {
+      if (f.status === "blocked") {
+        if (f.blockedById === mine.id) return c.json({ ok: true, status: "blocked", friendship_id: f.id });
+        return c.json({ error: "blocked" }, 403);
+      }
+      await found.db.update(socialFriendships).set({ status: "blocked", blockedById: mine.id, updatedAt: now }).where(eq(socialFriendships.id, f.id)).returning();
+      await purgeQueuedMessagesBetween(found.db, f.lowProfileId, f.highProfileId);
+      return c.json({ ok: true, status: "blocked", friendship_id: f.id });
+    }
+    // a hidden profile answers like one that doesn't exist, as everywhere
+    if (target.visibility !== "public") return c.json({ error: "not_found" }, 404);
+    const row = { id: randomUUID(), lowProfileId: low!, highProfileId: high!, requesterId: mine.id, status: "blocked", blockedById: mine.id, createdAt: now, updatedAt: now };
+    try {
+      await found.db.insert(socialFriendships).values(row);
+    } catch (e) {
+      if (!uniqueViolationBody(e) || attempt > 0) throw e;
+      continue;
+    }
+    return c.json({ ok: true, status: "blocked", friendship_id: row.id }, 201);
+  }
+});
+
+/**
+ * Report a profile, a catalog playlist or messages. It lands with the
+ * operator (the portal's admin page); nothing happens to the reported one
+ * by itself, and they are never told. What was reported is copied in, so
+ * an edit afterwards hides nothing. SIN cannot open a message box: the
+ * words in a report are the ones its reader chose to send along.
+ */
+app.post("/v1/social/reports", async (c) => {
+  const gate = await socialAuth(c, "social:write");
+  if ("response" in gate) return gate.response;
+  const { auth } = gate;
+  const publisher = socialPublisher(auth);
+  if (!publisher) return c.json({ error: "shared_key_cannot_publish" }, 403);
+  if (!rateLimiter.allowSocialReport(auth.bucket, new Date())) return c.json({ error: "rate_limited" }, 429);
+  const bodyText = gate.tokenBodyText ?? (await c.req.text());
+  if (new TextEncoder().encode(bodyText).byteLength > MAX_SOCIAL_REPORT_BODY_BYTES) return c.json({ error: "payload_too_large", maxBytes: MAX_SOCIAL_REPORT_BODY_BYTES }, 413);
+  let parsed: unknown;
+  try { parsed = JSON.parse(bodyText); } catch { return c.json({ error: "invalid_json" }, 400); }
+  const validation = validateSocialReport(parsed);
+  if (!validation.ok) return c.json({ error: "invalid_report", details: validation.errors }, 400);
+  const input = validation.value;
+  const found = requireDb();
+  if ("response" in found) return found.response;
+  const now = new Date();
+  const mine = input.profile_key ? await findProfileByPublisherKey(found.db, publisher.publisherKeyId, input.profile_key) : null;
+  let targetId: string;
+  let targetPublisherKeyId: string;
+  let snapshot: Record<string, unknown>;
+  if (input.kind === "playlist") {
+    const rows = await found.db.select().from(catalogPlaylists).where(eq(catalogPlaylists.id, input.playlist_id!)).limit(1);
+    const row = rows[0] as CatalogRow | undefined;
+    if (!row) return c.json({ error: "not_found" }, 404);
+    targetId = row.id;
+    targetPublisherKeyId = row.publisherKeyId;
+    snapshot = { name: row.name, description: row.description, owner_name: row.ownerName, server_name: row.serverName, user_tags: row.userTags ?? [], entry_key: row.entryKey };
+  } else {
+    const target = await findProfileByHandle(found.db, input.handle!);
+    const tie = target && mine ? await findFriendshipByPair(found.db, mine.id, target.id) : null;
+    // a hidden profile the reporter has no tie to answers like none at all
+    if (!target || (target.visibility !== "public" && !tie && target.id !== mine?.id)) return c.json({ error: "not_found" }, 404);
+    targetId = target.id;
+    targetPublisherKeyId = target.publisherKeyId;
+    snapshot = { handle: target.handle, display_name: target.displayName, bio: target.bio, avatar_data_url: target.avatarDataUrl };
+  }
+  if (targetId === mine?.id) return c.json({ error: "cannot_report_self" }, 400);
+  const made = await found.db.insert(socialReports).values({
+    id: randomUUID(), kind: input.kind, reason: input.reason, note: input.note,
+    targetId, targetPublisherKeyId, snapshot, messages: input.messages,
+    reporterPublisherKeyId: publisher.publisherKeyId, reporterHandle: mine?.handle ?? "",
+    status: "open", createdAt: now, resolvedAt: null,
+  }).onConflictDoNothing().returning();
+  // the same thing twice from the same server while it is still open
+  if (made.length === 0) return c.json({ ok: true, already: true });
+  return c.json({ ok: true }, 201);
+});
+
 app.delete("/v1/social/friends/:friendshipId", async (c) => {
   const gate = await socialAuth(c, "social:write");
   if ("response" in gate) return gate.response;
@@ -3368,6 +3507,8 @@ async function purgeQueuedMessagesBetween(db: SinDb, aId: string, bId: string): 
  *  inline, in the same opportunistic style as the reclaim nonce
  *  prune, so no new service exists for it. */
 export async function sweepSocialMessages(db: SinDb, now: Date = new Date()): Promise<number> {
+  // answered reports go here too: their messages are nobody's to keep
+  await db.delete(socialReports).where(lt(socialReports.resolvedAt, new Date(now.getTime() - SOCIAL_REPORT_KEEP_DAYS * 86_400_000)));
   const graceCutoff = new Date(now.getTime() - SOCIAL_MESSAGE_DELIVERED_GRACE_HOURS * 3_600_000);
   const gone = await db.delete(socialMessages).where(or(
     lt(socialMessages.expiresAt, now),

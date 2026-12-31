@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation'
 import { auth } from '@/auth'
 import { prisma } from '@/lib/prisma'
 import { bindingState, nodeFingerprint } from '@/lib/binding'
+import { Reports } from './reports'
 import { AdminRevokeButton } from './revoke-button'
 import { AdminUnbindButton } from './unbind-button'
 import { BrandLockup } from '@/components/brand'
@@ -104,8 +105,11 @@ export default async function AdminPage() {
       <p className="mt-4 text-xs leading-relaxed text-white/35">
         Pool traffic totals (distinct reporting tokens, aggregate rows,
         publication state) live on the SIN side of the database, which this
-        portal deliberately does not read — not shown here.
+        portal deliberately does not read — not shown here. The reports below
+        are the one exception: people sent them to you.
       </p>
+
+      <Reports />
 
       <h2 className="kicker mb-4 mt-10">
         Accounts ({accounts.length})

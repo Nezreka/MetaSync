@@ -47,6 +47,8 @@ import {
   socialMessages as socialMessagesTable,
   socialPresence as socialPresenceTable,
   socialProfiles as socialProfilesTable,
+  socialReports as socialReportsTable,
+  socialTakedowns as socialTakedownsTable,
   socialRequestNonces as socialNoncesTable,
 } from "../src/sin/schema.ts";
 
@@ -185,6 +187,13 @@ export interface SocialFriendshipRow {
   createdAt: Date; updatedAt: Date;
 }
 export interface SocialBaselineRow { key: string; week: string; genreShares: unknown; obscurityBands: unknown; updatedAt: Date; }
+export interface SocialReportRow {
+  id: string; kind: string; reason: string; note: string;
+  targetId: string; targetPublisherKeyId: string; snapshot: Record<string, unknown>;
+  messages: { mine: boolean; text: string; sent_at: string }[];
+  reporterPublisherKeyId: string; reporterHandle: string;
+  status: string; createdAt: Date; resolvedAt: Date | null;
+}
 export interface SocialNonceRow { nonce: string; publisherKeyId: string; seenAt: Date; }
 
 function socialMatch(row: Record<string, unknown>, params: unknown[]): boolean {
@@ -376,7 +385,7 @@ class FakeQuery {
           );
       if (exact.length > 0) {
         rows = rows.filter((r) =>
-          exact.every((p) => p === r.publisherKeyId || p === r.entryKey),
+          exact.every((p) => p === r.publisherKeyId || p === r.entryKey || p === r.id),
         );
       }
       // The catalog count query (select({total: count()})): answer
@@ -455,6 +464,11 @@ class FakeQuery {
     if (this.table === socialNoncesTable) {
       const params = sqlParams(this.cond);
       return this.fake.socialNonceRows.filter((r) => params.length === 0 || socialMatch(r as unknown as Record<string, unknown>, params)).map((r) => ({ ...r }));
+    }
+    if (this.table === socialReportsTable) return this.fake.socialReportRows.map((r) => ({ ...r }));
+    if (this.table === socialTakedownsTable) {
+      const params = sqlParams(this.cond);
+      return this.fake.socialTakedownRows.filter((r) => params.includes(r.key)).map((r) => ({ ...r }));
     }
     if (this.table === socialMessagesTable) {
       // Three read shapes, told apart by their params:
@@ -691,6 +705,13 @@ class InsertQuery {
       fake.socialNonceRows.push({ ...v });
       return [{ ...v }];
     }
+    if (this.table === socialReportsTable) {
+      // the partial unique index: one OPEN report per reporter and thing
+      const v = rows[0] as unknown as SocialReportRow;
+      if (fake.socialReportRows.some((r) => r.status === "open" && r.reporterPublisherKeyId === v.reporterPublisherKeyId && r.kind === v.kind && r.targetId === v.targetId)) return [];
+      fake.socialReportRows.push({ ...v });
+      return [{ ...v }];
+    }
     if (this.table === socialMessagesTable) {
       // Insert-or-nothing on the client id (the route's idempotency
       // door): a duplicate id inserts nothing and returns no rows,
@@ -747,6 +768,8 @@ export class FakeSinDb {
   socialFriendshipRows: SocialFriendshipRow[] = [];
   socialBaselineRows: SocialBaselineRow[] = [];
   socialNonceRows: SocialNonceRow[] = [];
+  socialReportRows: SocialReportRow[] = [];
+  socialTakedownRows: { key: string; kind: string; label: string; createdAt: Date }[] = [];
   socialMessageRows: SocialMessageRow[] = [];
   touchAttempts = 0;
   touchApplied = 0;
@@ -1020,6 +1043,11 @@ export class FakeSinDb {
             const [param] = sqlParams(cond);
             const cutoff = param as Date;
             if (cutoff instanceof Date) this.socialNonceRows = this.socialNonceRows.filter((r) => !(r.seenAt < cutoff));
+            return [];
+          }
+          if (table === socialReportsTable) {
+            const [cutoff] = sqlParams(cond) as [Date];
+            this.socialReportRows = this.socialReportRows.filter((r) => !(r.resolvedAt && r.resolvedAt < cutoff));
             return [];
           }
           if (table === socialMessagesTable) {
